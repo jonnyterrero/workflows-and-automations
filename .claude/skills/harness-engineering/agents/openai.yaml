@@ -1,0 +1,7 @@
+interface:
+  display_name: "Harness Engineering"
+  short_description: "Diagnose, scaffold, and audit coding-agent harnesses"
+  default_prompt: "Use $harness-engineering to diagnose, create, or audit the harness (AGENTS.md, feature_list.json, init.sh, progress/handoff) for this repository."
+
+policy:
+  allow_implicit_invocation: true

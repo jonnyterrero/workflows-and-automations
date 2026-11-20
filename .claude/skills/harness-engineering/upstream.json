@@ -1,0 +1,10 @@
+{
+  "repository": "https://github.com/walkinglabs/learn-harness-engineering",
+  "sourceSkill": "skills/harness-creator",
+  "ref": "main",
+  "commit": "f7aa3b0c7aec0a682535b37586281394e07476b7",
+  "commitDate": "2026-11-15T11:03:39+08:00",
+  "license": "MIT",
+  "upstreamSkillMdSha256": "6b152a8c5191fb3092f8371046e43846b8f42c60509c7c6eec282658beee81df",
+  "hubOwnedFiles": ["SKILL.md", "references/course-principles.md", "agents/openai.yaml", "upstream.json"]
+}

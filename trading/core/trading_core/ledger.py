@@ -1,0 +1,609 @@
+"""Canonical SQLAlchemy ledger — SQLite locally, Postgres in the cloud."""
+
+from __future__ import annotations
+
+import os
+from collections.abc import AsyncIterator
+from datetime import UTC, datetime
+from decimal import Decimal
+from pathlib import Path
+from typing import Any
+
+from sqlalchemy import (
+    Boolean,
+    DateTime,
+    Index,
+    Numeric,
+    String,
+    Text,
+    UniqueConstraint,
+    event,
+    func,
+    select,
+    update,
+)
+from sqlalchemy.engine import make_url
+from sqlalchemy.ext.asyncio import (
+    AsyncEngine,
+    AsyncSession,
+    async_sessionmaker,
+    create_async_engine,
+)
+from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
+
+from trading_core.models import (
+    AssetClass,
+    ExecutionMode,
+    Fill,
+    OrderIntent,
+    OrderSide,
+    OrderState,
+    Position,
+    Venue,
+)
+from trading_core.risk import SimplePortfolio, StrategyStats
+
+DEFAULT_DATABASE_URL = "sqlite+aiosqlite:///./data/trading_core.db"
+SUPPORTED_POSTGRES_ASYNC_DRIVERS = {"postgresql+asyncpg", "postgresql+psycopg"}
+
+
+def normalize_database_url(raw: str) -> str:
+    if raw.startswith("postgres://"):
+        raw = raw.replace("postgres://", "postgresql://", 1)
+    if raw.startswith("postgresql://") and "+asyncpg" not in raw and "+psycopg" not in raw:
+        return raw.replace("postgresql://", "postgresql+asyncpg://", 1)
+    if raw.startswith("postgresql+psycopg2://"):
+        return raw.replace("postgresql+psycopg2://", "postgresql+asyncpg://", 1)
+    return raw
+
+
+class Base(DeclarativeBase):
+    pass
+
+
+class OrderIntentRow(Base):
+    __tablename__ = "order_intents"
+    __table_args__ = (Index("ix_order_intents_strategy_state", "strategy_id", "state"),)
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    strategy_id: Mapped[str] = mapped_column(String(128), nullable=False)
+    venue: Mapped[str] = mapped_column(String(32), nullable=False)
+    symbol: Mapped[str] = mapped_column(String(64), nullable=False)
+    asset_class: Mapped[str] = mapped_column(String(32), nullable=False)
+    side: Mapped[str] = mapped_column(String(8), nullable=False)
+    quantity: Mapped[Decimal] = mapped_column(Numeric(24, 10), nullable=False)
+    limit_price: Mapped[Decimal | None] = mapped_column(Numeric(24, 10), nullable=True)
+    expected_edge_pct: Mapped[Decimal] = mapped_column(Numeric(12, 6), nullable=False, default=0)
+    mode: Mapped[str] = mapped_column(String(16), nullable=False)
+    state: Mapped[str] = mapped_column(String(32), nullable=False)
+    outcome: Mapped[str | None] = mapped_column(String(8), nullable=True)
+    expiry: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    notional_usd: Mapped[Decimal | None] = mapped_column(Numeric(24, 10), nullable=True)
+    equity_usd: Mapped[Decimal | None] = mapped_column(Numeric(24, 10), nullable=True)
+    rationale: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    metadata_json: Mapped[str | None] = mapped_column(Text, nullable=True)
+    venue_order_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    reject_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+
+
+class FillRow(Base):
+    __tablename__ = "fills"
+    __table_args__ = (Index("ix_fills_order_id", "order_id"),)
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    order_id: Mapped[str] = mapped_column(String(36), nullable=False)
+    venue: Mapped[str] = mapped_column(String(32), nullable=False)
+    symbol: Mapped[str] = mapped_column(String(64), nullable=False)
+    side: Mapped[str] = mapped_column(String(8), nullable=False)
+    quantity: Mapped[Decimal] = mapped_column(Numeric(24, 10), nullable=False)
+    price: Mapped[Decimal] = mapped_column(Numeric(24, 10), nullable=False)
+    fee_usd: Mapped[Decimal] = mapped_column(Numeric(24, 10), nullable=False, default=0)
+    mode: Mapped[str] = mapped_column(String(16), nullable=False)
+    filled_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    venue_fill_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    metadata_json: Mapped[str | None] = mapped_column(Text, nullable=True)
+
+
+class PositionRow(Base):
+    __tablename__ = "positions"
+    __table_args__ = (
+        UniqueConstraint("venue", "symbol", "mode", "outcome", name="uq_positions_venue_symbol"),
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True, autoincrement=True)
+    venue: Mapped[str] = mapped_column(String(32), nullable=False)
+    symbol: Mapped[str] = mapped_column(String(64), nullable=False)
+    asset_class: Mapped[str] = mapped_column(String(32), nullable=False)
+    quantity: Mapped[Decimal] = mapped_column(Numeric(24, 10), nullable=False)
+    avg_cost: Mapped[Decimal] = mapped_column(Numeric(24, 10), nullable=False)
+    market_value: Mapped[Decimal | None] = mapped_column(Numeric(24, 10), nullable=True)
+    unrealized_pnl: Mapped[Decimal | None] = mapped_column(Numeric(24, 10), nullable=True)
+    outcome: Mapped[str | None] = mapped_column(String(8), nullable=True)
+    expiry: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    mode: Mapped[str] = mapped_column(String(16), nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    metadata_json: Mapped[str | None] = mapped_column(Text, nullable=True)
+
+
+class EquitySnapshotRow(Base):
+    __tablename__ = "equity_snapshots"
+    __table_args__ = (Index("ix_equity_snapshots_ts", "captured_at"),)
+
+    id: Mapped[int] = mapped_column(primary_key=True, autoincrement=True)
+    equity_usd: Mapped[Decimal] = mapped_column(Numeric(24, 10), nullable=False)
+    peak_equity_usd: Mapped[Decimal] = mapped_column(Numeric(24, 10), nullable=False)
+    cash_usd: Mapped[Decimal] = mapped_column(Numeric(24, 10), nullable=False, default=0)
+    daily_pnl_usd: Mapped[Decimal] = mapped_column(Numeric(24, 10), nullable=False, default=0)
+    mode: Mapped[str] = mapped_column(String(16), nullable=False)
+    captured_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+
+
+class RiskEventRow(Base):
+    __tablename__ = "risk_events"
+    __table_args__ = (Index("ix_risk_events_ts", "created_at"),)
+
+    id: Mapped[int] = mapped_column(primary_key=True, autoincrement=True)
+    event_type: Mapped[str] = mapped_column(String(64), nullable=False)
+    order_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    message: Mapped[str] = mapped_column(Text, nullable=False)
+    kill_switch: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    metadata_json: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+
+
+class StrategyRunRow(Base):
+    __tablename__ = "strategy_runs"
+
+    id: Mapped[int] = mapped_column(primary_key=True, autoincrement=True)
+    strategy_id: Mapped[str] = mapped_column(String(128), nullable=False)
+    mode: Mapped[str] = mapped_column(String(16), nullable=False)
+    status: Mapped[str] = mapped_column(String(32), nullable=False)
+    intents_proposed: Mapped[int] = mapped_column(nullable=False, default=0)
+    intents_approved: Mapped[int] = mapped_column(nullable=False, default=0)
+    intents_rejected: Mapped[int] = mapped_column(nullable=False, default=0)
+    fills_count: Mapped[int] = mapped_column(nullable=False, default=0)
+    started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    notes: Mapped[str | None] = mapped_column(Text, nullable=True)
+
+
+class KillSwitchStateRow(Base):
+    """Singleton row persisting kill-switch across restarts."""
+
+    __tablename__ = "kill_switch_state"
+
+    id: Mapped[int] = mapped_column(primary_key=True)  # always 1
+    active: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    reason: Mapped[str | None] = mapped_column(Text, nullable=True)
+    tripped_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    reset_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
+def _json_dumps(data: dict[str, Any] | None) -> str | None:
+    if not data:
+        return None
+    import json
+
+    return json.dumps(data, default=str)
+
+
+def _json_loads(raw: str | None) -> dict[str, Any]:
+    if not raw:
+        return {}
+    import json
+
+    return json.loads(raw)
+
+
+class Ledger:
+    """Async persistence for orders, fills, positions, equity, and risk events."""
+
+    def __init__(self, database_url: str | None = None) -> None:
+        raw = normalize_database_url(database_url or os.getenv("DATABASE_URL", DEFAULT_DATABASE_URL))
+        self.database_url = raw
+        self._engine = self._build_engine(raw)
+        self._session_factory = async_sessionmaker(
+            self._engine, expire_on_commit=False, class_=AsyncSession
+        )
+
+    @staticmethod
+    def _build_engine(raw: str) -> AsyncEngine:
+        url = make_url(raw)
+        engine_kwargs: dict[str, object] = {
+            "future": True,
+            "echo": os.getenv("SQL_ECHO", "false").lower() == "true",
+        }
+        if url.drivername.startswith("sqlite"):
+            if url.database and url.database not in (":memory:", ""):
+                Path(url.database).parent.mkdir(parents=True, exist_ok=True)
+            engine_kwargs["connect_args"] = {"check_same_thread": False}
+            engine = create_async_engine(raw, **engine_kwargs)
+
+            @event.listens_for(engine.sync_engine, "connect")
+            def _enable_sqlite_fk(dbapi_connection, _connection_record) -> None:  # type: ignore[no-untyped-def]
+                cursor = dbapi_connection.cursor()
+                cursor.execute("PRAGMA foreign_keys=ON")
+                cursor.close()
+
+            return engine
+
+        if url.drivername.startswith("postgresql"):
+            normalized = normalize_database_url(raw)
+            nurl = make_url(normalized)
+            if nurl.drivername not in SUPPORTED_POSTGRES_ASYNC_DRIVERS:
+                raise ValueError(
+                    f"PostgreSQL DATABASE_URL must use an async driver; got {nurl.drivername}"
+                )
+            return create_async_engine(normalized, **engine_kwargs)
+
+        raise ValueError(f"Unsupported database URL driver: {url.drivername}")
+
+    @property
+    def engine(self) -> AsyncEngine:
+        return self._engine
+
+    def session(self) -> AsyncSession:
+        return self._session_factory()
+
+    async def create_tables(self) -> None:
+        async with self._engine.begin() as conn:
+            await conn.run_sync(Base.metadata.create_all)
+        async with self._session_factory() as session:
+            existing = await session.get(KillSwitchStateRow, 1)
+            if existing is None:
+                session.add(KillSwitchStateRow(id=1, active=False))
+                await session.commit()
+
+    async def dispose(self) -> None:
+        await self._engine.dispose()
+
+    async def save_order_intent(self, intent: OrderIntent) -> None:
+        async with self._session_factory() as session:
+            row = OrderIntentRow(
+                id=intent.id,
+                strategy_id=intent.strategy_id,
+                venue=intent.venue.value,
+                symbol=intent.symbol,
+                asset_class=intent.asset_class.value,
+                side=intent.side.value,
+                quantity=intent.quantity,
+                limit_price=intent.limit_price,
+                expected_edge_pct=intent.expected_edge_pct,
+                mode=intent.mode.value,
+                state=intent.state.value,
+                outcome=intent.outcome.value if intent.outcome else None,
+                expiry=intent.expiry,
+                notional_usd=intent.notional_usd,
+                equity_usd=intent.equity_usd,
+                rationale=intent.rationale,
+                metadata_json=_json_dumps(intent.metadata),
+                venue_order_id=intent.venue_order_id,
+                reject_reason=intent.reject_reason,
+                created_at=intent.created_at,
+                updated_at=intent.updated_at,
+            )
+            await session.merge(row)
+            await session.commit()
+
+    async def update_order_state(
+        self,
+        order_id: str,
+        state: OrderState,
+        *,
+        venue_order_id: str | None = None,
+        reject_reason: str | None = None,
+        quantity: Decimal | None = None,
+        notional_usd: Decimal | None = None,
+    ) -> None:
+        values: dict[str, Any] = {
+            "state": state.value,
+            "updated_at": datetime.now(UTC),
+        }
+        if venue_order_id is not None:
+            values["venue_order_id"] = venue_order_id
+        if reject_reason is not None:
+            values["reject_reason"] = reject_reason
+        if quantity is not None:
+            values["quantity"] = quantity
+        if notional_usd is not None:
+            values["notional_usd"] = notional_usd
+        async with self._session_factory() as session:
+            await session.execute(
+                update(OrderIntentRow).where(OrderIntentRow.id == order_id).values(**values)
+            )
+            await session.commit()
+
+    async def save_fill(self, fill: Fill) -> None:
+        async with self._session_factory() as session:
+            session.add(
+                FillRow(
+                    id=fill.id,
+                    order_id=fill.order_id,
+                    venue=fill.venue.value,
+                    symbol=fill.symbol,
+                    side=fill.side.value,
+                    quantity=fill.quantity,
+                    price=fill.price,
+                    fee_usd=fill.fee_usd,
+                    mode=fill.mode.value,
+                    filled_at=fill.filled_at,
+                    venue_fill_id=fill.venue_fill_id,
+                    metadata_json=_json_dumps(fill.metadata),
+                )
+            )
+            await session.commit()
+
+    async def upsert_position(self, position: Position) -> None:
+        async with self._session_factory() as session:
+            outcome = position.outcome.value if position.outcome else None
+            stmt = select(PositionRow).where(
+                PositionRow.venue == position.venue.value,
+                PositionRow.symbol == position.symbol,
+                PositionRow.mode == position.mode.value,
+                PositionRow.outcome == outcome,
+            )
+            existing = (await session.execute(stmt)).scalar_one_or_none()
+            if existing is None:
+                session.add(
+                    PositionRow(
+                        venue=position.venue.value,
+                        symbol=position.symbol,
+                        asset_class=position.asset_class.value,
+                        quantity=position.quantity,
+                        avg_cost=position.avg_cost,
+                        market_value=position.market_value,
+                        unrealized_pnl=position.unrealized_pnl,
+                        outcome=outcome,
+                        expiry=position.expiry,
+                        mode=position.mode.value,
+                        updated_at=position.updated_at,
+                        metadata_json=_json_dumps(position.metadata),
+                    )
+                )
+            else:
+                existing.quantity = position.quantity
+                existing.avg_cost = position.avg_cost
+                existing.market_value = position.market_value
+                existing.unrealized_pnl = position.unrealized_pnl
+                existing.updated_at = position.updated_at
+                existing.metadata_json = _json_dumps(position.metadata)
+            await session.commit()
+
+    async def record_equity_snapshot(
+        self,
+        *,
+        equity_usd: Decimal,
+        peak_equity_usd: Decimal,
+        cash_usd: Decimal,
+        daily_pnl_usd: Decimal,
+        mode: ExecutionMode,
+    ) -> None:
+        async with self._session_factory() as session:
+            session.add(
+                EquitySnapshotRow(
+                    equity_usd=equity_usd,
+                    peak_equity_usd=peak_equity_usd,
+                    cash_usd=cash_usd,
+                    daily_pnl_usd=daily_pnl_usd,
+                    mode=mode.value,
+                    captured_at=datetime.now(UTC),
+                )
+            )
+            await session.commit()
+
+    async def record_risk_event(
+        self,
+        event_type: str,
+        message: str,
+        *,
+        order_id: str | None = None,
+        kill_switch: bool = False,
+        metadata: dict[str, Any] | None = None,
+    ) -> None:
+        async with self._session_factory() as session:
+            session.add(
+                RiskEventRow(
+                    event_type=event_type,
+                    order_id=order_id,
+                    message=message,
+                    kill_switch=kill_switch,
+                    metadata_json=_json_dumps(metadata),
+                )
+            )
+            if kill_switch:
+                ks = await session.get(KillSwitchStateRow, 1)
+                if ks is None:
+                    session.add(
+                        KillSwitchStateRow(
+                            id=1,
+                            active=True,
+                            reason=message,
+                            tripped_at=datetime.now(UTC),
+                        )
+                    )
+                else:
+                    ks.active = True
+                    ks.reason = message
+                    ks.tripped_at = datetime.now(UTC)
+            await session.commit()
+
+    async def get_kill_switch(self) -> tuple[bool, str | None]:
+        async with self._session_factory() as session:
+            ks = await session.get(KillSwitchStateRow, 1)
+            if ks is None:
+                return False, None
+            return ks.active, ks.reason
+
+    async def set_kill_switch(self, active: bool, reason: str | None = None) -> None:
+        async with self._session_factory() as session:
+            ks = await session.get(KillSwitchStateRow, 1)
+            now = datetime.now(UTC)
+            if ks is None:
+                session.add(
+                    KillSwitchStateRow(
+                        id=1,
+                        active=active,
+                        reason=reason,
+                        tripped_at=now if active else None,
+                        reset_at=None if active else now,
+                    )
+                )
+            else:
+                ks.active = active
+                ks.reason = reason
+                if active:
+                    ks.tripped_at = now
+                else:
+                    ks.reset_at = now
+            await session.commit()
+
+    async def start_strategy_run(self, strategy_id: str, mode: ExecutionMode) -> int:
+        async with self._session_factory() as session:
+            row = StrategyRunRow(
+                strategy_id=strategy_id,
+                mode=mode.value,
+                status="running",
+                started_at=datetime.now(UTC),
+            )
+            session.add(row)
+            await session.commit()
+            await session.refresh(row)
+            return row.id
+
+    async def finish_strategy_run(
+        self,
+        run_id: int,
+        *,
+        status: str = "completed",
+        intents_proposed: int = 0,
+        intents_approved: int = 0,
+        intents_rejected: int = 0,
+        fills_count: int = 0,
+        notes: str | None = None,
+    ) -> None:
+        async with self._session_factory() as session:
+            await session.execute(
+                update(StrategyRunRow)
+                .where(StrategyRunRow.id == run_id)
+                .values(
+                    status=status,
+                    intents_proposed=intents_proposed,
+                    intents_approved=intents_approved,
+                    intents_rejected=intents_rejected,
+                    fills_count=fills_count,
+                    finished_at=datetime.now(UTC),
+                    notes=notes,
+                )
+            )
+            await session.commit()
+
+    async def get_portfolio(
+        self,
+        mode: ExecutionMode,
+        *,
+        fallback_equity: Decimal = Decimal("0"),
+    ) -> SimplePortfolio:
+        async with self._session_factory() as session:
+            snap_stmt = (
+                select(EquitySnapshotRow)
+                .where(EquitySnapshotRow.mode == mode.value)
+                .order_by(EquitySnapshotRow.captured_at.desc())
+                .limit(1)
+            )
+            snap = (await session.execute(snap_stmt)).scalar_one_or_none()
+            pos_stmt = select(PositionRow).where(
+                PositionRow.mode == mode.value,
+                PositionRow.quantity != 0,
+            )
+            positions = (await session.execute(pos_stmt)).scalars().all()
+            open_symbols = {p.symbol.upper() for p in positions}
+
+            if snap is not None:
+                return SimplePortfolio(
+                    equity_usd=Decimal(snap.equity_usd),
+                    peak_equity_usd=Decimal(snap.peak_equity_usd),
+                    daily_pnl_usd=Decimal(snap.daily_pnl_usd),
+                    open_symbols=open_symbols,
+                )
+
+            return SimplePortfolio(
+                equity_usd=fallback_equity,
+                peak_equity_usd=fallback_equity,
+                daily_pnl_usd=Decimal("0"),
+                open_symbols=open_symbols,
+            )
+
+    async def get_strategy_stats(self, strategy_id: str) -> StrategyStats:
+        async with self._session_factory() as session:
+            fill_stmt = (
+                select(FillRow, OrderIntentRow)
+                .join(OrderIntentRow, FillRow.order_id == OrderIntentRow.id)
+                .where(OrderIntentRow.strategy_id == strategy_id)
+            )
+            rows = (await session.execute(fill_stmt)).all()
+            if not rows:
+                return StrategyStats()
+
+            # Rough expectancy: sum signed notional - fees over closed fills (buy negative cash)
+            pnls: list[Decimal] = []
+            for fill, _intent in rows:
+                signed = fill.quantity * fill.price
+                if fill.side == OrderSide.BUY.value:
+                    pnls.append(-(signed + fill.fee_usd))
+                else:
+                    pnls.append(signed - fill.fee_usd)
+            trade_count = len(pnls)
+            net = sum(pnls, Decimal("0"))
+            expectancy = net / trade_count if trade_count else Decimal("0")
+            return StrategyStats(
+                trade_count=trade_count,
+                net_expectancy_usd=expectancy,
+                max_drawdown_pct=Decimal("0"),
+            )
+
+    async def list_recent_orders(self, limit: int = 20) -> list[OrderIntent]:
+        async with self._session_factory() as session:
+            stmt = select(OrderIntentRow).order_by(OrderIntentRow.created_at.desc()).limit(limit)
+            rows = (await session.execute(stmt)).scalars().all()
+            return [_row_to_intent(r) for r in rows]
+
+
+def _row_to_intent(row: OrderIntentRow) -> OrderIntent:
+    from trading_core.models import BinaryOutcome
+
+    return OrderIntent(
+        id=row.id,
+        strategy_id=row.strategy_id,
+        venue=Venue(row.venue),
+        symbol=row.symbol,
+        asset_class=AssetClass(row.asset_class),
+        side=OrderSide(row.side),
+        quantity=Decimal(row.quantity),
+        limit_price=Decimal(row.limit_price) if row.limit_price is not None else None,
+        expected_edge_pct=Decimal(row.expected_edge_pct),
+        mode=ExecutionMode(row.mode),
+        state=OrderState(row.state),
+        outcome=BinaryOutcome(row.outcome) if row.outcome else None,
+        expiry=row.expiry,
+        notional_usd=Decimal(row.notional_usd) if row.notional_usd is not None else None,
+        equity_usd=Decimal(row.equity_usd) if row.equity_usd is not None else None,
+        rationale=row.rationale,
+        metadata=_json_loads(row.metadata_json),
+        created_at=row.created_at,
+        updated_at=row.updated_at,
+        venue_order_id=row.venue_order_id,
+        reject_reason=row.reject_reason,
+    )
+
+
+async def iter_sessions(ledger: Ledger) -> AsyncIterator[AsyncSession]:
+    async with ledger.session() as session:
+        yield session

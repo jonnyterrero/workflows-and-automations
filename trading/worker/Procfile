@@ -1,0 +1,1 @@
+web: python -m trading_worker.runner

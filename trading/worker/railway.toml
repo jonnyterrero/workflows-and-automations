@@ -1,0 +1,21 @@
+# Railway service for the autonomous trading worker.
+# Set the Railway service root / watch to the repository root and point the
+# Dockerfile at trading/worker/Dockerfile (build context = repo root).
+# This is intentionally separate from root render.yaml (Render intel API).
+
+[build]
+builder = "DOCKERFILE"
+dockerfilePath = "trading/worker/Dockerfile"
+watchPatterns = [
+  "trading/core/**",
+  "trading/adapters/**",
+  "trading/worker/**",
+  "config/public-sleeve-policy.yaml",
+]
+
+[deploy]
+startCommand = "python -m trading_worker.runner"
+healthcheckPath = "/health"
+healthcheckTimeout = 30
+restartPolicyType = "ON_FAILURE"
+restartPolicyMaxRetries = 10

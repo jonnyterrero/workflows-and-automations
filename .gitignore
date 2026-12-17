@@ -9,6 +9,7 @@ build/
 .env.*
 !trading/trading-intelligence-agent/.env.example
 !trading/pilot-engine/.env.example
+!trading/worker/.env.example
 !agents/JonnyJr/.env.example
 *.pem
 *.key

@@ -20,7 +20,7 @@ _DASHBOARD_PATH = Path(__file__).with_name("dashboard.html")
 
 
 def create_app(state: WorkerState, worker: AutonomousWorker | None = None) -> FastAPI:
-    app = FastAPI(title="Autonomous Trading Worker", version="0.2.0")
+    app = FastAPI(title="Autonomous Trading Worker", version="0.3.0")
 
     def _admin_token() -> str:
         if worker is not None:
@@ -66,9 +66,24 @@ def create_app(state: WorkerState, worker: AutonomousWorker | None = None) -> Fa
 
     @app.get("/status")
     async def status() -> dict[str, Any]:
+        venues = list(state.active_venues)
+        if worker is not None and not venues:
+            venues = [v.value for v in worker.adapters_by_venue]
+        live_flags = dict(state.venue_live_flags)
+        known = ("kalshi", "okx_us", "polymarket_us", "public", "paper")
+        venue_status = {
+            name: {
+                "wired": name in venues,
+                "allow_live": bool(live_flags.get(name, False)),
+            }
+            for name in known
+        }
         return {
             "mode": state.mode.value,
             "active_strategies": state.active_strategies,
+            "active_venues": venues,
+            "venues": venue_status,
+            "venue_live_flags": live_flags,
             "kill_switch": {
                 "active": state.kill_switch_active,
                 "reason": state.kill_switch_reason,
@@ -149,6 +164,18 @@ def create_app(state: WorkerState, worker: AutonomousWorker | None = None) -> Fa
             state.daily_pnl_usd = portfolio_daily
             state.drawdown_pct = drawdown
 
+        # Attach venue context to graduation rows for the dashboard.
+        strategy_venue = {
+            "stage0_kalshi": "kalshi",
+            "stage0_okx_crypto": "okx_us",
+            "stage0_polymarket_us": "polymarket_us",
+            "stage0_public_rebalance": "public",
+            "stage0_demo": "paper",
+        }
+        for row in graduation:
+            sid = str(row.get("strategy_id") or "")
+            row["venue"] = strategy_venue.get(sid, "unknown")
+
         return {
             "kill_switch": {
                 "active": state.kill_switch_active,
@@ -158,6 +185,8 @@ def create_app(state: WorkerState, worker: AutonomousWorker | None = None) -> Fa
             "drawdown_pct": str(drawdown),
             "equity_usd": str(state.equity_usd),
             "graduation": graduation,
+            "venues": list(state.active_venues),
+            "venue_live_flags": dict(state.venue_live_flags),
         }
 
     @app.post("/admin/reset-kill-switch")

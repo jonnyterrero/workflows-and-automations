@@ -17,6 +17,8 @@ from trading_worker.runner import AutonomousWorker, WorkerState
 from trading_worker.strategies.stage0_demo import Stage0DemoStrategy
 from trading_worker.strategies.stage0_kalshi import Stage0KalshiStrategy
 from trading_worker.strategies.stage0_okx_crypto import Stage0OkxCryptoStrategy
+from trading_worker.strategies.stage0_polymarket_us import Stage0PolymarketUSStrategy
+from trading_worker.strategies.stage0_public_rebalance import Stage0PublicRebalanceStrategy
 
 
 @pytest.mark.asyncio
@@ -211,3 +213,143 @@ def test_resolved_strategy_ids_prefers_enabled() -> None:
         strategy_ids="stage0_demo",
     )
     assert settings.resolved_strategy_ids() == ["stage0_kalshi", "stage0_okx_crypto"]
+
+
+@pytest.mark.asyncio
+async def test_four_venue_concurrent_paper_smoke(tmp_path) -> None:
+    """All four Stage 0 strategies run concurrently against PaperAdapter."""
+    db = tmp_path / "four.db"
+    settings = PlatformSettings(
+        execution_mode=ExecutionMode.PAPER,
+        database_url=f"sqlite+aiosqlite:///{db}",
+        enabled_strategies=(
+            "stage0_kalshi,stage0_okx_crypto,stage0_polymarket_us,stage0_public_rebalance"
+        ),
+        starting_paper_equity_usd=Decimal(1000),
+        live_enabled=False,
+    )
+    ledger = Ledger(settings.database_url)
+    adapter = PaperAdapter(starting_cash_usd=Decimal(1000))
+    adapter.set_quote(
+        VenueQuote(
+            venue=Venue.PAPER,
+            symbol="KXETHD-DEMO",
+            asset_class=AssetClass.BINARY_EVENT,
+            bid=Decimal("0.25"),
+            ask=Decimal("0.28"),
+            last=Decimal("0.26"),
+            yes_bid=Decimal("0.25"),
+            yes_ask=Decimal("0.28"),
+            no_bid=Decimal("0.72"),
+            no_ask=Decimal("0.75"),
+            fee_bps=Decimal(7),
+        )
+    )
+    adapter.set_quote(
+        VenueQuote(
+            venue=Venue.PAPER,
+            symbol="PMUS-DEMO",
+            asset_class=AssetClass.BINARY_EVENT,
+            bid=Decimal("0.25"),
+            ask=Decimal("0.28"),
+            last=Decimal("0.26"),
+            yes_bid=Decimal("0.25"),
+            yes_ask=Decimal("0.28"),
+            no_bid=Decimal("0.72"),
+            no_ask=Decimal("0.75"),
+            fee_bps=Decimal(0),
+        )
+    )
+
+    strategies = [
+        Stage0KalshiStrategy(mode=ExecutionMode.PAPER, symbols=["KXETHD-DEMO"]),
+        Stage0OkxCryptoStrategy(
+            mode=ExecutionMode.PAPER,
+            symbols=["BTC-USDT"],
+            dca_interval_ticks=1,
+            min_edge_pct=Decimal(10),
+        ),
+        Stage0PolymarketUSStrategy(mode=ExecutionMode.PAPER, symbols=["PMUS-DEMO"]),
+        Stage0PublicRebalanceStrategy(
+            mode=ExecutionMode.PAPER,
+            target_allocations={"SPY": Decimal("0.40")},
+            min_drift_pct=Decimal("1.0"),
+        ),
+    ]
+
+    worker = AutonomousWorker(
+        settings=settings,
+        ledger=ledger,
+        risk_engine=RiskEngine(
+            RiskConfig(
+                live_enabled=False,
+                crypto_min_edge_pct=Decimal(10),
+                binary_min_edge_pct=Decimal(2),
+                equity_min_edge_pct=Decimal("0.5"),
+            )
+        ),
+        adapters={Venue.PAPER: adapter},
+        strategies=strategies,
+    )
+    await worker.setup()
+    assert worker.state.active_strategies == [
+        "stage0_kalshi",
+        "stage0_okx_crypto",
+        "stage0_polymarket_us",
+        "stage0_public_rebalance",
+    ]
+
+    summary = await worker.run_once()
+    assert summary["proposed"] >= 1
+    assert "strategy_errors" in summary
+    # Concurrent strategies should not crash the loop
+    assert isinstance(summary["approved"] + summary["rejected"], int)
+
+    app = create_app(worker.state, worker)
+    transport = ASGITransport(app=app)
+    async with AsyncClient(transport=transport, base_url="http://test") as client:
+        status = await client.get("/status")
+        body = status.json()
+        assert set(body["active_strategies"]) == {
+            "stage0_kalshi",
+            "stage0_okx_crypto",
+            "stage0_polymarket_us",
+            "stage0_public_rebalance",
+        }
+        assert "venues" in body
+        assert "kalshi" in body["venues"]
+        assert "polymarket_us" in body["venues"]
+        assert "public" in body["venues"]
+
+        risk = await client.get("/risk")
+        grads = risk.json()["graduation"]
+        assert {g["strategy_id"] for g in grads} >= {
+            "stage0_kalshi",
+            "stage0_okx_crypto",
+            "stage0_polymarket_us",
+            "stage0_public_rebalance",
+        }
+        assert all("venue" in g for g in grads)
+
+        dash = await client.get("/")
+        assert dash.status_code == 200
+        assert "Polymarket US" in dash.text or "polymarket_us" in dash.text
+
+    await ledger.dispose()
+
+
+def test_build_strategies_registers_all_four() -> None:
+    settings = PlatformSettings(
+        execution_mode=ExecutionMode.PAPER,
+        enabled_strategies=(
+            "stage0_kalshi,stage0_okx_crypto,stage0_polymarket_us,stage0_public_rebalance"
+        ),
+    )
+    worker = AutonomousWorker(settings=settings, strategies=[])
+    built = worker._build_strategies()
+    assert [s.id for s in built] == [
+        "stage0_kalshi",
+        "stage0_okx_crypto",
+        "stage0_polymarket_us",
+        "stage0_public_rebalance",
+    ]

@@ -63,6 +63,7 @@
       border-radius: 999px;
       border: 1px solid var(--line);
       font-size: 0.8rem;
+      margin: 0.15rem 0.2rem 0.15rem 0;
     }
     .footer { color: var(--muted); font-size: 0.8rem; text-align: center; padding: 1rem; }
     a { color: var(--accent); }
@@ -75,13 +76,21 @@
 <body>
   <header>
     <h1>Autonomous Trading Worker</h1>
-    <div class="sub">Stage 0 · Kalshi · OKX US · Polymarket US · Public.com · refreshes every 15s</div>
+    <div class="sub">Stage 0 · Phase 4 agent-state + live feeds · refreshes every 15s</div>
   </header>
   <main>
     <section class="grid" id="kpi"></section>
     <section class="card">
       <div class="label">Venues</div>
       <div id="venues" style="margin-top:0.6rem"></div>
+    </section>
+    <section class="card">
+      <div class="label">Live feeds</div>
+      <div id="feeds" style="margin-top:0.6rem"></div>
+    </section>
+    <section class="card">
+      <div class="label">Agent-state portfolio &amp; overlap</div>
+      <div id="portfolio" style="margin-top:0.6rem" class="sub">Loading…</div>
     </section>
     <section class="card">
       <div class="label">Active strategies</div>
@@ -109,17 +118,31 @@
         </table>
       </div>
     </section>
+    <section class="card">
+      <div class="label">Journal (trd-*)</div>
+      <div style="overflow-x:auto;margin-top:0.5rem">
+        <table>
+          <thead>
+            <tr><th>ID</th><th>Kind</th><th>Instrument</th><th>Outcome</th></tr>
+          </thead>
+          <tbody id="journal"></tbody>
+        </table>
+      </div>
+    </section>
   </main>
   <div class="footer">
     JSON: <a href="/status">/status</a> · <a href="/health">/health</a> ·
-    <a href="/positions">/positions</a> · <a href="/risk">/risk</a>
+    <a href="/positions">/positions</a> · <a href="/risk">/risk</a> ·
+    <a href="/portfolio">/portfolio</a> · <a href="/journal">/journal</a>
   </div>
   <script>
     async function load() {
-      const [status, risk, intents] = await Promise.all([
+      const [status, risk, intents, portfolio, journal] = await Promise.all([
         fetch("/status").then(r => r.json()),
         fetch("/risk").then(r => r.json()),
         fetch("/intents?limit=8").then(r => r.json()),
+        fetch("/portfolio").then(r => r.json()),
+        fetch("/journal?limit=8").then(r => r.json()),
       ]);
       const ks = status.kill_switch || {};
       const kpi = document.getElementById("kpi");
@@ -132,6 +155,7 @@
         <div class="card"><div class="label">Kill switch</div><div class="value ${ks.active ? "bad" : "ok"}">${ks.active ? "TRIPPED" : "ok"}</div></div>
         <div class="card"><div class="label">Daily PnL</div><div class="value">${risk.daily_pnl_usd}</div></div>
         <div class="card"><div class="label">Drawdown</div><div class="value">${risk.drawdown_pct}%</div></div>
+        <div class="card"><div class="label">Live feeds</div><div class="value ${status.live_feeds_enabled ? "ok" : "warn"}">${status.live_feeds_enabled ? "ON" : "off"}</div></div>
       `;
       const venueMap = status.venues || {};
       const venueOrder = ["kalshi", "okx_us", "polymarket_us", "public", "paper"];
@@ -141,6 +165,34 @@
         const live = v.allow_live ? " · live-opt-in" : "";
         return `<span class="pill ${wired}">${name}${v.wired ? " ✓" : ""}${live}</span>`;
       }).join(" ") || "<span class='sub'>none</span>";
+
+      const feedHealth = (portfolio.live_feeds && portfolio.live_feeds.health) || status.feed_health || {};
+      const feedsObj = feedHealth.feeds || feedHealth;
+      const feedNames = Object.keys(feedsObj);
+      document.getElementById("feeds").innerHTML = feedNames.length
+        ? feedNames.map(name => {
+            const h = feedsObj[name] || {};
+            const cls = h.ok ? "ok" : "warn";
+            return `<span class="pill ${cls}">${name}${h.ok ? " ✓" : " · " + (h.last_error || h.detail || "idle")}</span>`;
+          }).join(" ")
+        : `<span class="sub">${status.live_feeds_enabled ? "awaiting first poll" : "LIVE_FEEDS_ENABLED=false"}</span>`;
+
+      const ov = portfolio.overlap || {};
+      const wl = (portfolio.watchlist || []).map(w => w.symbol).join(", ") || "—";
+      const staleCls = portfolio.stale ? "warn" : "ok";
+      document.getElementById("portfolio").innerHTML = `
+        <div><span class="${staleCls}">as_of: ${portfolio.as_of || "null"} ${portfolio.stale ? "(stale)" : ""}</span></div>
+        <div class="sub" style="margin-top:0.35rem">source: ${portfolio.loaded_from || "—"}</div>
+        <div style="margin-top:0.5rem">Watchlist: ${wl}</div>
+        <div style="margin-top:0.5rem">
+          Crypto combined: <strong>${ov.crypto_combined_pct || "0"}%</strong>
+          / cap ${ov.crypto_combined_cap_pct || "—"}%
+          · Tech/semi: <strong>${ov.tech_semi_overlap_pct || "0"}%</strong>
+          / cap ${ov.tech_semi_cap_pct || "—"}%
+        </div>
+        ${(portfolio.warnings || []).slice(0, 3).map(w => `<div class="warn" style="margin-top:0.35rem;font-size:0.85rem">${w}</div>`).join("")}
+      `;
+
       document.getElementById("strategies").innerHTML = (status.active_strategies || [])
         .map(s => `<span class="pill">${s}</span>`).join(" ") || "<span class='sub'>none</span>";
       const gradBody = document.getElementById("grad");
@@ -162,6 +214,15 @@
           <td>${i.side}</td>
           <td>${i.state}</td>
         </tr>`).join("") : `<tr><td colspan="4" class="sub">No intents yet</td></tr>`;
+      const journalBody = document.getElementById("journal");
+      const jrows = (journal.records || []);
+      journalBody.innerHTML = jrows.length ? jrows.map(r => `
+        <tr>
+          <td>${r.id}</td>
+          <td>${r.kind}</td>
+          <td>${r.instrument || "—"}</td>
+          <td>${r.outcome || "—"}</td>
+        </tr>`).join("") : `<tr><td colspan="4" class="sub">${journal.enabled ? "No records yet" : "TRADING_JOURNAL_PATH unset (in-memory only)"}</td></tr>`;
     }
     load().catch(console.error);
     setInterval(() => load().catch(console.error), 15000);

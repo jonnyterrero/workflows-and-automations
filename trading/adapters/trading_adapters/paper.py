@@ -1,9 +1,16 @@
-"""Simulated broker/exchange for Stage 0 offline and cloud paper validation."""
+"""Simulated broker/exchange for Stage 0 offline and cloud paper validation.
+
+When ``LiveMarketFeeds`` is attached and enabled, ``get_quote`` prices off real
+public market data (with fee/slippage still applied on fills) and falls back to
+cached/simulated quotes if a single feed times out.
+"""
 
 from __future__ import annotations
 
+import logging
 from datetime import UTC, datetime
 from decimal import Decimal
+from typing import TYPE_CHECKING
 from uuid import uuid4
 
 from trading_core.models import (
@@ -20,6 +27,11 @@ from trading_core.models import (
 
 from trading_adapters.base import AdapterError, PreflightResult, VenueAdapter
 
+if TYPE_CHECKING:
+    from trading_adapters.feeds import LiveMarketFeeds
+
+logger = logging.getLogger("trading_adapters.paper")
+
 
 class PaperAdapter(VenueAdapter):
     """In-memory paper venue supporting equities, crypto, and binary events."""
@@ -33,6 +45,7 @@ class PaperAdapter(VenueAdapter):
         fee_bps: Decimal = Decimal(5),
         slippage_bps: Decimal = Decimal(2),
         quotes: dict[str, VenueQuote] | None = None,
+        feeds: LiveMarketFeeds | None = None,
     ) -> None:
         self.cash = starting_cash_usd
         self.fee_bps = fee_bps
@@ -41,153 +54,116 @@ class PaperAdapter(VenueAdapter):
         self._positions: dict[str, Position] = {}
         self._orders: dict[str, OrderIntent] = {}
         self.mode = ExecutionMode.PAPER
+        self.feeds = feeds
+        self.live_quote_hits: int = 0
+        self.live_quote_fallbacks: int = 0
 
     @staticmethod
     def _default_quotes() -> dict[str, VenueQuote]:
         now = datetime.now(UTC)
-        return {
-            "AAPL": VenueQuote(
-                venue=Venue.PAPER,
-                symbol="AAPL",
-                asset_class=AssetClass.EQUITY,
-                bid=Decimal("189.50"),
-                ask=Decimal("189.60"),
-                last=Decimal("189.55"),
-                fee_bps=Decimal(0),
-                ts=now,
-            ),
-            "BTC-USD": VenueQuote(
-                venue=Venue.PAPER,
-                symbol="BTC-USD",
-                asset_class=AssetClass.CRYPTO,
-                bid=Decimal(95000),
-                ask=Decimal(95100),
-                last=Decimal(95050),
-                fee_bps=Decimal(10),
-                ts=now,
-            ),
-            "ETH-USD": VenueQuote(
-                venue=Venue.PAPER,
-                symbol="ETH-USD",
-                asset_class=AssetClass.CRYPTO,
-                bid=Decimal(3500),
-                ask=Decimal(3505),
-                last=Decimal(3502),
-                fee_bps=Decimal(10),
-                ts=now,
-            ),
-            "SOL-USD": VenueQuote(
-                venue=Venue.PAPER,
-                symbol="SOL-USD",
-                asset_class=AssetClass.CRYPTO,
-                bid=Decimal(145),
-                ask=Decimal(145.5),
-                last=Decimal(145.2),
-                fee_bps=Decimal(10),
-                ts=now,
-            ),
-            "UNI-USD": VenueQuote(
-                venue=Venue.PAPER,
-                symbol="UNI-USD",
-                asset_class=AssetClass.CRYPTO,
-                bid=Decimal(9.5),
-                ask=Decimal(9.55),
-                last=Decimal(9.52),
-                fee_bps=Decimal(10),
-                ts=now,
-            ),
-            "ADA-USD": VenueQuote(
-                venue=Venue.PAPER,
-                symbol="ADA-USD",
-                asset_class=AssetClass.CRYPTO,
-                bid=Decimal("0.72"),
-                ask=Decimal("0.725"),
-                last=Decimal("0.722"),
-                fee_bps=Decimal(10),
-                ts=now,
-            ),
-            "KXETHD-DEMO": VenueQuote(
-                venue=Venue.PAPER,
-                symbol="KXETHD-DEMO",
-                asset_class=AssetClass.BINARY_EVENT,
-                bid=Decimal("0.42"),
-                ask=Decimal("0.44"),
-                last=Decimal("0.43"),
-                yes_bid=Decimal("0.42"),
-                yes_ask=Decimal("0.44"),
-                no_bid=Decimal("0.56"),
-                no_ask=Decimal("0.58"),
-                fee_bps=Decimal(7),
-                expiry=now.replace(year=now.year + 1) if now.year < 9999 else now,
-                settlement_source="paper",
-                ts=now,
-            ),
-            "PMUS-DEMO": VenueQuote(
-                venue=Venue.PAPER,
-                symbol="PMUS-DEMO",
-                asset_class=AssetClass.BINARY_EVENT,
-                bid=Decimal("0.32"),
-                ask=Decimal("0.35"),
-                last=Decimal("0.33"),
-                yes_bid=Decimal("0.32"),
-                yes_ask=Decimal("0.35"),
-                no_bid=Decimal("0.65"),
-                no_ask=Decimal("0.68"),
-                fee_bps=Decimal(0),
-                expiry=now.replace(year=now.year + 1) if now.year < 9999 else now,
-                settlement_source="paper",
-                ts=now,
-            ),
-            "SPY": VenueQuote(
-                venue=Venue.PAPER,
-                symbol="SPY",
-                asset_class=AssetClass.EQUITY,
-                bid=Decimal("520.00"),
-                ask=Decimal("520.10"),
-                last=Decimal("520.05"),
-                fee_bps=Decimal(0),
-                ts=now,
-            ),
-            "QQQ": VenueQuote(
-                venue=Venue.PAPER,
-                symbol="QQQ",
-                asset_class=AssetClass.EQUITY,
-                bid=Decimal("450.00"),
-                ask=Decimal("450.10"),
-                last=Decimal("450.05"),
-                fee_bps=Decimal(0),
-                ts=now,
-            ),
-            "IWM": VenueQuote(
-                venue=Venue.PAPER,
-                symbol="IWM",
-                asset_class=AssetClass.EQUITY,
-                bid=Decimal("210.00"),
-                ask=Decimal("210.10"),
-                last=Decimal("210.05"),
-                fee_bps=Decimal(0),
-                ts=now,
-            ),
-            "BND": VenueQuote(
-                venue=Venue.PAPER,
-                symbol="BND",
-                asset_class=AssetClass.EQUITY,
-                bid=Decimal("72.00"),
-                ask=Decimal("72.05"),
-                last=Decimal("72.02"),
-                fee_bps=Decimal(0),
-                ts=now,
-            ),
+        equity_defaults = {
+            "VOO": Decimal("520.00"),
+            "VXUS": Decimal("65.00"),
+            "QQQM": Decimal("210.00"),
+            "SMH": Decimal("250.00"),
+            "NLR": Decimal("90.00"),
+            "GLD": Decimal("240.00"),
+            "IBIT": Decimal("55.00"),
+            "SGOV": Decimal("100.20"),
+            "AAPL": Decimal("189.55"),
+            "SPY": Decimal("520.05"),
+            "QQQ": Decimal("450.05"),
+            "IWM": Decimal("210.05"),
+            "BND": Decimal("72.02"),
         }
+        quotes: dict[str, VenueQuote] = {}
+        for sym, last in equity_defaults.items():
+            slip = last * Decimal("0.0002")
+            quotes[sym] = VenueQuote(
+                venue=Venue.PAPER,
+                symbol=sym,
+                asset_class=AssetClass.EQUITY,
+                bid=last - slip,
+                ask=last + slip,
+                last=last,
+                fee_bps=Decimal(0),
+                ts=now,
+            )
+        crypto_defaults = {
+            "BTC-USD": Decimal(95050),
+            "ETH-USD": Decimal(3502),
+            "SOL-USD": Decimal("145.2"),
+            "UNI-USD": Decimal("9.52"),
+            "ADA-USD": Decimal("0.722"),
+        }
+        for sym, last in crypto_defaults.items():
+            slip = last * Decimal("0.001")
+            quotes[sym] = VenueQuote(
+                venue=Venue.PAPER,
+                symbol=sym,
+                asset_class=AssetClass.CRYPTO,
+                bid=last - slip,
+                ask=last + slip,
+                last=last,
+                fee_bps=Decimal(10),
+                ts=now,
+            )
+        quotes["KXETHD-DEMO"] = VenueQuote(
+            venue=Venue.PAPER,
+            symbol="KXETHD-DEMO",
+            asset_class=AssetClass.BINARY_EVENT,
+            bid=Decimal("0.42"),
+            ask=Decimal("0.44"),
+            last=Decimal("0.43"),
+            yes_bid=Decimal("0.42"),
+            yes_ask=Decimal("0.44"),
+            no_bid=Decimal("0.56"),
+            no_ask=Decimal("0.58"),
+            fee_bps=Decimal(7),
+            expiry=now.replace(year=now.year + 1) if now.year < 9999 else now,
+            settlement_source="paper",
+            ts=now,
+        )
+        quotes["PMUS-DEMO"] = VenueQuote(
+            venue=Venue.PAPER,
+            symbol="PMUS-DEMO",
+            asset_class=AssetClass.BINARY_EVENT,
+            bid=Decimal("0.32"),
+            ask=Decimal("0.35"),
+            last=Decimal("0.33"),
+            yes_bid=Decimal("0.32"),
+            yes_ask=Decimal("0.35"),
+            no_bid=Decimal("0.65"),
+            no_ask=Decimal("0.68"),
+            fee_bps=Decimal(0),
+            expiry=now.replace(year=now.year + 1) if now.year < 9999 else now,
+            settlement_source="paper",
+            ts=now,
+        )
+        return quotes
 
     def set_quote(self, quote: VenueQuote) -> None:
         self._quotes[quote.symbol.upper()] = quote
 
     async def get_quote(self, symbol: str) -> VenueQuote:
         key = symbol.upper()
+        if self.feeds is not None and self.feeds.enabled:
+            try:
+                live = await self.feeds.get_quote(key)
+                if live is not None:
+                    self.live_quote_hits += 1
+                    self._quotes[key] = live
+                    return live
+            except Exception as exc:
+                logger.debug("live feed miss for %s: %s", key, exc)
+            self.live_quote_fallbacks += 1
         if key not in self._quotes:
             raise AdapterError(f"paper: no quote for {symbol}")
         return self._quotes[key]
+
+    async def aclose(self) -> None:
+        if self.feeds is not None:
+            await self.feeds.aclose()
 
     async def get_positions(self) -> list[Position]:
         return [p for p in self._positions.values() if p.quantity != 0]

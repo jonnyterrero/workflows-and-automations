@@ -173,3 +173,76 @@ def test_graduation_gate_for_live() -> None:
         ),
     )
     assert ok.approved
+
+
+def test_ibit_plus_crypto_overlap_cap() -> None:
+    from trading_core.risk import SymbolExposure
+
+    engine = RiskEngine(
+        RiskConfig(crypto_min_edge_pct=Decimal("10")),
+        max_crypto_combined_pct=Decimal("10"),
+    )
+    # Existing IBIT 8% + BTC 5% = 13% already over; new BTC buy must reject
+    portfolio = SimplePortfolio(
+        equity_usd=Decimal("10000"),
+        peak_equity_usd=Decimal("10000"),
+        exposures=[
+            SymbolExposure(symbol="IBIT", notional_usd=Decimal("800"), venue="public"),
+            SymbolExposure(symbol="BTC-USD", notional_usd=Decimal("500"), venue="okx_us"),
+        ],
+    )
+    buy = _intent(
+        symbol="ETH-USD",
+        asset_class=AssetClass.CRYPTO,
+        expected_edge_pct=Decimal("12"),
+        limit_price=Decimal("3500"),
+        quantity=Decimal("0.01"),
+    )
+    verdict = engine.evaluate(buy, portfolio)
+    assert not verdict.approved
+    assert any("crypto_overlap_cap" in r for r in verdict.reasons)
+
+    # Under cap: IBIT 3% only
+    under = SimplePortfolio(
+        equity_usd=Decimal("10000"),
+        peak_equity_usd=Decimal("10000"),
+        exposures=[
+            SymbolExposure(symbol="IBIT", notional_usd=Decimal("300"), venue="public"),
+        ],
+    )
+    ok = engine.evaluate(buy, under)
+    assert ok.approved
+    assert any("crypto_overlap" in r for r in ok.reasons)
+
+
+def test_voo_qqqm_smh_overlap_warning() -> None:
+    from trading_core.risk import SymbolExposure
+
+    engine = RiskEngine(
+        RiskConfig(equity_min_edge_pct=Decimal("0.5")),
+        max_tech_semi_overlap_pct=Decimal("50"),
+    )
+    # Existing VOO+QQQM+SMH = 60% → warning note but still approve (soft)
+    portfolio = SimplePortfolio(
+        equity_usd=Decimal("10000"),
+        peak_equity_usd=Decimal("10000"),
+        exposures=[
+            SymbolExposure(symbol="VOO", notional_usd=Decimal("3000"), venue="public"),
+            SymbolExposure(symbol="QQQM", notional_usd=Decimal("2000"), venue="public"),
+            SymbolExposure(symbol="SMH", notional_usd=Decimal("1000"), venue="public"),
+        ],
+    )
+    buy = _intent(
+        symbol="SMH",
+        asset_class=AssetClass.EQUITY,
+        expected_edge_pct=Decimal("2"),
+        limit_price=Decimal("250"),
+        quantity=Decimal("1"),
+    )
+    verdict = engine.evaluate(buy, portfolio)
+    assert verdict.approved
+    assert any("tech_semi_overlap_warning" in r for r in verdict.reasons)
+
+    summary = engine.overlap_summary(portfolio)
+    assert summary["tech_semi_overlap_pct"] == Decimal("60")
+    assert summary["crypto_combined_pct"] == Decimal("0")

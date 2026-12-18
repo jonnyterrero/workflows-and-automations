@@ -20,7 +20,7 @@ _DASHBOARD_PATH = Path(__file__).with_name("dashboard.html")
 
 
 def create_app(state: WorkerState, worker: AutonomousWorker | None = None) -> FastAPI:
-    app = FastAPI(title="Autonomous Trading Worker", version="0.3.0")
+    app = FastAPI(title="Autonomous Trading Worker", version="0.4.0")
 
     def _admin_token() -> str:
         if worker is not None:
@@ -96,6 +96,11 @@ def create_app(state: WorkerState, worker: AutonomousWorker | None = None) -> Fa
             "last_error": state.last_error,
             "strategy_errors": dict(state.strategy_errors),
             "running": state.running,
+            "live_feeds_enabled": state.live_feeds_enabled,
+            "feed_health": dict(state.feed_health),
+            "agent_state_loaded_from": state.agent_state_loaded_from,
+            "agent_state_stale": state.agent_state_stale,
+            "overlap_exposure": dict(state.overlap_exposure),
         }
 
     @app.get("/positions")
@@ -187,6 +192,66 @@ def create_app(state: WorkerState, worker: AutonomousWorker | None = None) -> Fa
             "graduation": graduation,
             "venues": list(state.active_venues),
             "venue_live_flags": dict(state.venue_live_flags),
+        }
+
+    @app.get("/portfolio")
+    async def portfolio() -> dict[str, Any]:
+        """Loaded agent-state holdings/watchlist, as_of staleness, overlap exposure."""
+        if worker is None:
+            return {
+                "watchlist": [],
+                "positions": [],
+                "cash": [],
+                "as_of": None,
+                "stale": True,
+                "warnings": ["worker not attached"],
+                "overlap": dict(state.overlap_exposure),
+                "live_feeds": {
+                    "enabled": state.live_feeds_enabled,
+                    "health": dict(state.feed_health),
+                },
+            }
+        snap = worker.agent_state
+        portfolio_view = await worker._portfolio_view()
+        overlap = worker.risk.overlap_summary(portfolio_view)
+        state.overlap_exposure = {
+            k: (str(v) if isinstance(v, Decimal) else v) for k, v in overlap.items()
+        }
+        if worker.feeds is not None:
+            state.feed_health = worker.feeds.health_snapshot()
+            state.live_feeds_enabled = worker.feeds.enabled
+        return {
+            "loaded_from": snap.loaded_from,
+            "as_of": snap.as_of.isoformat() if snap.as_of else snap.as_of_raw,
+            "as_of_raw": snap.as_of_raw,
+            "holdings_source": snap.holdings_source,
+            "stale": snap.stale,
+            "staleness_days": snap.staleness_days,
+            "warnings": list(snap.warnings),
+            "watchlist": [w.model_dump(mode="json") for w in snap.watchlist],
+            "positions": [p.model_dump(mode="json") for p in snap.positions],
+            "cash": [c.model_dump(mode="json") for c in snap.cash],
+            "policy": snap.policy.model_dump(mode="json"),
+            "overlap": {
+                k: (str(v) if isinstance(v, Decimal) else v) for k, v in overlap.items()
+            },
+            "live_feeds": {
+                "enabled": state.live_feeds_enabled,
+                "health": dict(state.feed_health),
+            },
+        }
+
+    @app.get("/journal")
+    async def journal(limit: int = Query(50, ge=1, le=200)) -> dict[str, Any]:
+        """Recent agent-state-compatible ``trd-*`` journal records."""
+        if worker is None:
+            return {"records": [], "path": None, "enabled": False}
+        records = worker.journal.recent_dicts(limit)
+        return {
+            "records": records,
+            "path": str(worker.journal.path) if worker.journal.path else None,
+            "enabled": worker.journal.enabled,
+            "count": len(records),
         }
 
     @app.post("/admin/reset-kill-switch")

@@ -88,6 +88,19 @@ class JournalRecord(BaseModel):
     as_of: str | None = None
 
 
+DEFAULT_VERCEL_JOURNAL_PATH = "/tmp/trading-journal.jsonl"
+
+
+def resolve_trading_journal_path(explicit: str | None = None) -> str | None:
+    """Resolve journal path; default to ``/tmp`` on Vercel read-only filesystems."""
+    raw = (explicit if explicit is not None else os.getenv("TRADING_JOURNAL_PATH") or "").strip()
+    if raw:
+        return raw
+    if os.getenv("VERCEL") in ("1", "true", "TRUE", "yes", "YES"):
+        return DEFAULT_VERCEL_JOURNAL_PATH
+    return None
+
+
 class TradingJournal:
     """Thread-safe append-only JSONL writer / reader."""
 
@@ -97,12 +110,12 @@ class TradingJournal:
         self._memory: list[JournalRecord] = []
         self._seq_by_date: dict[str, int] = {}
         if self.path is not None:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
             self._bootstrap_seq()
 
     @classmethod
     def from_env(cls) -> TradingJournal:
-        raw = (os.getenv("TRADING_JOURNAL_PATH") or "").strip()
-        return cls(path=raw or None)
+        return cls(path=resolve_trading_journal_path())
 
     @property
     def enabled(self) -> bool:

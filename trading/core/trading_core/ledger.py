@@ -30,6 +30,7 @@ from sqlalchemy.ext.asyncio import (
     create_async_engine,
 )
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
+from sqlalchemy.pool import NullPool
 
 from trading_core.models import (
     AssetClass,
@@ -48,13 +49,34 @@ SUPPORTED_POSTGRES_ASYNC_DRIVERS = {"postgresql+asyncpg", "postgresql+psycopg"}
 
 
 def normalize_database_url(raw: str) -> str:
+    """Normalize provider URLs (Neon / Railway / Render) to async SQLAlchemy drivers.
+
+    - ``postgres://`` → ``postgresql://``
+    - sync Postgres → ``postgresql+asyncpg://``
+    - ensure ``sslmode=require`` for remote Postgres (Neon serverless TLS)
+    """
     if raw.startswith("postgres://"):
         raw = raw.replace("postgres://", "postgresql://", 1)
     if raw.startswith("postgresql://") and "+asyncpg" not in raw and "+psycopg" not in raw:
-        return raw.replace("postgresql://", "postgresql+asyncpg://", 1)
+        raw = raw.replace("postgresql://", "postgresql+asyncpg://", 1)
     if raw.startswith("postgresql+psycopg2://"):
-        return raw.replace("postgresql+psycopg2://", "postgresql+asyncpg://", 1)
+        raw = raw.replace("postgresql+psycopg2://", "postgresql+asyncpg://", 1)
+    if raw.startswith("postgresql+") or raw.startswith("postgresql://"):
+        # Neon and most cloud Postgres require TLS; keep an explicit sslmode.
+        if "sslmode=" not in raw and "ssl=" not in raw:
+            sep = "&" if "?" in raw else "?"
+            raw = f"{raw}{sep}sslmode=require"
     return raw
+
+
+def _use_null_pool() -> bool:
+    """Prefer NullPool on Vercel / explicit serverless to avoid leaked connections."""
+    flag = (os.getenv("SQLALCHEMY_NULL_POOL") or "").strip().lower()
+    if flag in ("1", "true", "yes"):
+        return True
+    if flag in ("0", "false", "no"):
+        return False
+    return bool(os.getenv("VERCEL"))
 
 
 class Base(DeclarativeBase):
@@ -242,7 +264,26 @@ class Ledger:
                 raise ValueError(
                     f"PostgreSQL DATABASE_URL must use an async driver; got {nurl.drivername}"
                 )
-            return create_async_engine(normalized, **engine_kwargs)
+            # Drop sslmode from the URL for asyncpg (it wants connect_args["ssl"]).
+            query = dict(nurl.query)
+            wants_ssl = False
+            for key in ("sslmode", "ssl"):
+                if key in query:
+                    val = str(query.pop(key)).lower()
+                    wants_ssl = wants_ssl or val not in ("disable", "false", "0", "prefer")
+            if "neon.tech" in (nurl.host or "") or os.getenv("VERCEL"):
+                wants_ssl = True
+            clean = nurl.set(query=query)
+            connect_args: dict[str, object] = {}
+            if wants_ssl:
+                connect_args["ssl"] = True
+            if connect_args:
+                engine_kwargs["connect_args"] = connect_args
+            if _use_null_pool():
+                engine_kwargs["poolclass"] = NullPool
+            else:
+                engine_kwargs["pool_pre_ping"] = True
+            return create_async_engine(clean, **engine_kwargs)
 
         raise ValueError(f"Unsupported database URL driver: {url.drivername}")
 

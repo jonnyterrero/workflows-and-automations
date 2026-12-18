@@ -1,0 +1,21 @@
+{
+  "$schema": "https://openapi.vercel.sh/vercel.json",
+  "functions": {
+    "api/index.py": {
+      "maxDuration": 60,
+      "excludeFiles": "{agents/**,automations/**,plugins/**,projects/**,portfolio/**,docs/**,scripts/**,**/*.md,**/tests/**,trading/trading-intelligence-agent/**,trading/pilot-engine/**,trading/trading-desk/**,.claude/**,.cursor/**}"
+    }
+  },
+  "rewrites": [
+    {
+      "source": "/(.*)",
+      "destination": "/api"
+    }
+  ],
+  "crons": [
+    {
+      "path": "/api/cron/tick",
+      "schedule": "0 14 * * *"
+    }
+  ]
+}

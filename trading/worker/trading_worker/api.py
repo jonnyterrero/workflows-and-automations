@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import secrets
+from contextlib import suppress
 from decimal import Decimal
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -273,5 +274,30 @@ def create_app(state: WorkerState, worker: AutonomousWorker | None = None) -> Fa
             kill_switch=False,
         )
         return {"ok": True, "kill_switch_active": False}
+
+    @app.post("/admin/kill-switch")
+    async def trip_kill_switch(
+        request: Request,
+        _: None = Depends(require_admin),
+    ) -> dict[str, Any]:
+        """Trip the kill switch (cloud requires ``ADMIN_API_TOKEN``)."""
+        reason = "operator_trip"
+        with suppress(Exception):
+            body = await request.json()
+            if isinstance(body, dict) and body.get("reason"):
+                reason = str(body["reason"])
+        if worker is None:
+            return {"ok": False, "error": "worker not attached"}
+        worker.risk.trip_kill_switch()
+        await worker.ledger.set_kill_switch(True, reason=reason)
+        state.kill_switch_active = True
+        state.kill_switch_reason = reason
+        await worker.ledger.record_risk_event(
+            "kill_switch",
+            f"operator trip via /admin/kill-switch: {reason}",
+            kill_switch=True,
+        )
+        await worker.alerts.circuit_breaker(reason)
+        return {"ok": True, "kill_switch_active": True, "reason": reason}
 
     return app

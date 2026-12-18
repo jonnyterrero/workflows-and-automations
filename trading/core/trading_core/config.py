@@ -184,6 +184,7 @@ class PlatformSettings(BaseSettings):
             os.getenv("RAILWAY_ENVIRONMENT")
             or os.getenv("RAILWAY_SERVICE_NAME")
             or os.getenv("RENDER")
+            or os.getenv("VERCEL")
             or os.getenv("CLOUD_MODE", "").lower() in ("1", "true", "yes")
         )
 

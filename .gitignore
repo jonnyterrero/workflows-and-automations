@@ -38,6 +38,8 @@ agents/agent-team/dist/skill_ids.json
 agents/agent-team/dist/agent_ids.json
 
 # Python
+.venv/
+venv/
 __pycache__/
 *.py[cod]
 

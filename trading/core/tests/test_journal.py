@@ -87,3 +87,19 @@ def test_memory_only_when_path_unset() -> None:
     )
     assert rec.id.startswith("trd-")
     assert len(journal.recent(5)) == 1
+
+
+def test_vercel_journal_defaults_to_tmp(monkeypatch, tmp_path: Path) -> None:
+    from trading_core.journal import (
+        DEFAULT_VERCEL_JOURNAL_PATH,
+        resolve_trading_journal_path,
+    )
+
+    monkeypatch.delenv("TRADING_JOURNAL_PATH", raising=False)
+    monkeypatch.setenv("VERCEL", "1")
+    assert resolve_trading_journal_path() == DEFAULT_VERCEL_JOURNAL_PATH
+
+    # Explicit path still wins on Vercel.
+    custom = str(tmp_path / "custom-journal.jsonl")
+    monkeypatch.setenv("TRADING_JOURNAL_PATH", custom)
+    assert resolve_trading_journal_path() == custom

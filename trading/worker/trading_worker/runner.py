@@ -129,8 +129,10 @@ class AutonomousWorker:
         )
 
     def _build_journal(self) -> TradingJournal:
-        path = self.settings.trading_journal_path.strip()
-        return TradingJournal(path=path or None)
+        from trading_core.journal import resolve_trading_journal_path
+
+        path = resolve_trading_journal_path(self.settings.trading_journal_path.strip() or None)
+        return TradingJournal(path=path)
 
     def _build_feeds(self) -> LiveMarketFeeds:
         return LiveMarketFeeds(

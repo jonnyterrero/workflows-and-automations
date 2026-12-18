@@ -1,10 +1,97 @@
-# Deploy autonomous trading worker (Railway)
+# Deploy autonomous trading worker
 
-Phase 4 worker is cloud-ready for 24/7 paper/demo Stage 0 across **all four venues**,
+Phase 4 worker is cloud-ready for paper/demo Stage 0 across **all four venues**,
 with **agent-state** watchlist/overlap guards and optional **live public market data**
 so paper fills can price off real-world quotes without private API keys.
 
 Build context is the **repository root** (not `trading/worker/` alone).
+
+Two free-tier friendly paths:
+
+| Path | Best for | Tick cadence |
+|------|----------|--------------|
+| **Neon Postgres + Vercel** (below) | Serverless dashboard + cron, $0 Hobby | Vercel Hobby: 1×/day; optional GitHub Actions every 15m |
+| **Railway** (container) | Always-on loop with Dockerfile | Continuous `LOOP_INTERVAL_SECONDS` |
+
+## Free Tier: Neon Postgres + Vercel
+
+Serverless FastAPI entrypoint: [`api/index.py`](../api/index.py) (repo root).
+Routes reuse the same dashboard and read APIs as the Railway worker, plus an
+authenticated Stage 0 tick at `/api/cron/tick`.
+
+### 1. Neon Postgres
+
+1. Create a free Neon project → copy the connection string.
+2. Prefer the **pooled** connection string for serverless.
+3. Either `postgres://…` or `postgresql://…` works — the ledger normalizes to
+   `postgresql+asyncpg://…` and adds `sslmode=require`.
+
+### 2. Vercel project
+
+1. Import this GitHub repo into Vercel (root directory = repo root).
+2. Vercel installs [`requirements.txt`](../requirements.txt) and loads `api/index.py`.
+3. [`vercel.json`](../vercel.json) registers a Hobby-safe cron:
+
+```json
+{ "path": "/api/cron/tick", "schedule": "0 14 * * *" }
+```
+
+(daily 14:00 UTC — Hobby allows at most one cron per day).
+
+4. Set environment variables (Production):
+
+```bash
+DATABASE_URL=postgresql://…@…neon.tech/…?sslmode=require
+EXECUTION_MODE=paper
+ENABLED_STRATEGIES=stage0_kalshi,stage0_okx_crypto,stage0_polymarket_us,stage0_public_rebalance
+ADMIN_API_TOKEN=<long-random-secret>
+CRON_SECRET=<long-random-secret>          # Vercel sends Authorization: Bearer automatically
+LIVE_FEEDS_ENABLED=true                   # optional public quotes
+# TRADING_JOURNAL_PATH defaults to /tmp/trading-journal.jsonl when VERCEL=1
+# AGENT_STATE_REPO=jonnyterrero/agent-state
+# GITHUB_TOKEN=…
+```
+
+5. Deploy. Open the deployment URL:
+   - `/` — mobile HTML dashboard
+   - `/health`, `/status`, `/portfolio`, `/journal`, …
+   - `GET|POST /api/cron/tick` — one Stage 0 tick (Bearer `CRON_SECRET` or `ADMIN_API_TOKEN`)
+
+Manual tick:
+
+```bash
+curl -fsS -H "Authorization: Bearer $CRON_SECRET" \
+  "https://YOUR_DEPLOYMENT.vercel.app/api/cron/tick"
+```
+
+Trip kill switch:
+
+```bash
+curl -X POST "$HOST/admin/kill-switch" \
+  -H "Authorization: Bearer $ADMIN_API_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"reason":"operator_pause"}'
+```
+
+### 3. Optional: GitHub Actions every 15 minutes
+
+Vercel Hobby only fires cron once per day. For denser paper ticks, enable
+[`.github/workflows/stage0-tick.yml`](../.github/workflows/stage0-tick.yml):
+
+1. Repo → Settings → Secrets → Actions:
+   - `VERCEL_CRON_URL` = `https://YOUR_DEPLOYMENT.vercel.app/api/cron/tick`
+   - `CRON_SECRET` = same value as the Vercel env var
+2. Workflow runs on `*/15 * * * *` and `workflow_dispatch`.
+3. If secrets are unset, the job **exits 0** with a notice (no failed spam).
+
+### Serverless notes
+
+- `SQLALCHEMY_NULL_POOL=1` is set automatically on Vercel so invocations do not
+  leak Postgres connections; non-Vercel Postgres uses `pool_pre_ping=True`.
+- Journal writes go to `/tmp/trading-journal.jsonl` when `VERCEL=1` and
+  `TRADING_JOURNAL_PATH` is unset (avoids `EROFS` on the read-only FS).
+- `EXECUTION_MODE` defaults to `paper` on Vercel; live trading stays on Railway
+  / supervised sessions only.
 
 ## 5-minute Railway launch (paper + live feeds)
 
@@ -155,6 +242,9 @@ Limit-only / no-options / no-shorting; protected automated-plan symbols are neve
 | `/risk` | Kill-switch, daily PnL, drawdown, Stage 0→1 graduation per venue |
 | `/portfolio` | agent-state watchlist/holdings, `as_of` staleness, crypto & tech/semi overlap % |
 | `/journal` | Recent `trd-*` append-only journal records |
+| `/api/cron/tick` | Vercel/GitHub: one Stage 0 tick (Bearer `CRON_SECRET` or `ADMIN_API_TOKEN`) |
+| `POST /admin/kill-switch` | Trip kill switch (Bearer `ADMIN_API_TOKEN` in cloud) |
+| `POST /admin/reset-kill-switch` | Reset kill switch (Bearer `ADMIN_API_TOKEN` in cloud) |
 
 Reset kill switch (cloud requires token):
 

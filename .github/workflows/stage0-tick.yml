@@ -1,0 +1,30 @@
+name: Stage 0 cron tick
+
+# Higher-frequency trigger than Vercel Hobby (1/day). Calls the deployed
+# /api/cron/tick endpoint when secrets are configured; otherwise exits 0.
+
+on:
+  schedule:
+    - cron: "*/15 * * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  tick:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Invoke Vercel Stage 0 tick
+        env:
+          VERCEL_CRON_URL: ${{ secrets.VERCEL_CRON_URL }}
+          CRON_SECRET: ${{ secrets.CRON_SECRET }}
+        run: |
+          set -euo pipefail
+          if [ -z "${VERCEL_CRON_URL:-}" ] || [ -z "${CRON_SECRET:-}" ]; then
+            echo "VERCEL_CRON_URL and/or CRON_SECRET unset — skipping tick (ok)."
+            exit 0
+          fi
+          curl -fsS -X GET \
+            -H "Authorization: Bearer ${CRON_SECRET}" \
+            "${VERCEL_CRON_URL}"

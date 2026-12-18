@@ -160,6 +160,14 @@ class PlatformSettings(BaseSettings):
     public_bridge_batch_path: str = ""
     public_intelligence_signals_path: str = ""
 
+    # Phase 4 — agent-state + live public feeds
+    live_feeds_enabled: bool = False  # LIVE_FEEDS_ENABLED
+    agent_state_dir: str = ""  # AGENT_STATE_DIR
+    agent_state_repo: str = ""  # AGENT_STATE_REPO e.g. jonnyterrero/agent-state
+    github_token: str = ""  # GITHUB_TOKEN (read-only fetch)
+    trading_journal_path: str = ""  # TRADING_JOURNAL_PATH
+    polygon_api_key: str = ""  # POLYGON_API_KEY (optional equity quotes)
+
     def risk_config(self) -> RiskConfig:
         return RiskConfig(live_enabled=self.live_enabled or RiskConfig().live_enabled)
 

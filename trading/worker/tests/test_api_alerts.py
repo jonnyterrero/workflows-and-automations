@@ -72,6 +72,23 @@ async def test_dashboard_and_status_endpoints(worker) -> None:
         positions = await client.get("/positions")
         assert "positions" in positions.json()
 
+        portfolio = await client.get("/portfolio")
+        assert portfolio.status_code == 200
+        pbody = portfolio.json()
+        assert "watchlist" in pbody
+        assert "overlap" in pbody
+        assert "stale" in pbody
+        assert "live_feeds" in pbody
+        # Default watchlist seeded when agent-state not mounted
+        symbols = {w["symbol"] for w in pbody["watchlist"]}
+        assert "VOO" in symbols or "IBIT" in symbols or len(symbols) >= 1
+
+        journal = await client.get("/journal")
+        assert journal.status_code == 200
+        jbody = journal.json()
+        assert "records" in jbody
+        assert "enabled" in jbody
+
 
 @pytest.mark.asyncio
 async def test_admin_reset_requires_bearer_in_cloud(worker) -> None:

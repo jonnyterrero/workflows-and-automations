@@ -11,15 +11,18 @@ from decimal import Decimal
 from typing import Any
 
 from trading_adapters.base import AdapterError, VenueAdapter
+from trading_adapters.feeds import LiveMarketFeeds
 from trading_adapters.kalshi import KalshiAdapter
 from trading_adapters.okx_us import OKXUSAdapter
 from trading_adapters.paper import PaperAdapter
 from trading_adapters.polymarket_us import PolymarketUSAdapter
 from trading_adapters.public import PublicAdapter
+from trading_core.agent_state import AgentStateLoader, AgentStateSnapshot
 from trading_core.config import PlatformSettings, RiskConfig, load_protected_symbols_from_policy
+from trading_core.journal import TradingJournal
 from trading_core.ledger import Ledger
 from trading_core.models import ExecutionMode, Fill, OrderIntent, OrderState, Venue
-from trading_core.risk import RiskEngine, SimplePortfolio, StrategyStats
+from trading_core.risk import RiskEngine, SimplePortfolio, StrategyStats, SymbolExposure
 
 from trading_worker.alerts import AlertNotifier
 from trading_worker.strategies.stage0_demo import Stage0DemoStrategy
@@ -57,6 +60,13 @@ class WorkerState:
             Venue.POLYMARKET_US.value: False,
             Venue.PUBLIC.value: False,
         }
+        # Phase 4 observability
+        self.live_feeds_enabled: bool = False
+        self.feed_health: dict[str, Any] = {}
+        self.agent_state_loaded_from: str = "defaults"
+        self.agent_state_stale: bool = False
+        self.agent_state_warnings: list[str] = []
+        self.overlap_exposure: dict[str, Any] = {}
 
 
 class AutonomousWorker:
@@ -71,15 +81,27 @@ class AutonomousWorker:
         strategies: list[Strategy] | None = None,
         state: WorkerState | None = None,
         alerts: AlertNotifier | None = None,
+        agent_state_loader: AgentStateLoader | None = None,
+        journal: TradingJournal | None = None,
+        feeds: LiveMarketFeeds | None = None,
     ) -> None:
         self.settings = settings or PlatformSettings()
         self.ledger = ledger or Ledger(self.settings.database_url)
+        self.agent_state_loader = agent_state_loader or self._build_agent_state_loader()
+        self.agent_state: AgentStateSnapshot = self.agent_state_loader.load()
+        self.journal = journal or self._build_journal()
+        self.feeds = feeds if feeds is not None else self._build_feeds()
         protected = load_protected_symbols_from_policy(self.settings.policy_path)
         risk_cfg = RiskConfig(
             live_enabled=self.settings.live_enabled,
             protected_symbols=protected,
         )
-        self.risk = risk_engine or RiskEngine(risk_cfg)
+        policy = self.agent_state.policy
+        self.risk = risk_engine or RiskEngine(
+            risk_cfg,
+            max_crypto_combined_pct=policy.max_crypto_combined_pct,
+            max_tech_semi_overlap_pct=policy.max_tech_semi_overlap_pct,
+        )
         self.adapters_by_venue: dict[Venue, VenueAdapter] = dict(adapters or {})
         self.adapter = adapter  # primary / default adapter (Phase 1 compat)
         self.strategies = strategies or []
@@ -94,6 +116,27 @@ class AutonomousWorker:
         self.state.mode = self.settings.execution_mode
         self.state.active_strategies = [s.id for s in self.strategies]
         self._sync_venue_state()
+        self._sync_agent_state_view()
+
+    def _build_agent_state_loader(self) -> AgentStateLoader:
+        from pathlib import Path
+
+        root = self.settings.agent_state_dir.strip()
+        return AgentStateLoader(
+            root=Path(root) if root else None,
+            repo=self.settings.agent_state_repo.strip() or None,
+            github_token=self.settings.github_token.strip() or None,
+        )
+
+    def _build_journal(self) -> TradingJournal:
+        path = self.settings.trading_journal_path.strip()
+        return TradingJournal(path=path or None)
+
+    def _build_feeds(self) -> LiveMarketFeeds:
+        return LiveMarketFeeds(
+            enabled=bool(self.settings.live_feeds_enabled),
+            polygon_api_key=self.settings.polygon_api_key.strip() or None,
+        )
 
     def _sync_venue_state(self) -> None:
         self.state.active_venues = [v.value for v in self.adapters_by_venue]
@@ -105,6 +148,15 @@ class AutonomousWorker:
             Venue.POLYMARKET_US.value: bool(self.settings.polymarket_us_allow_live),
             Venue.PUBLIC.value: bool(self.settings.public_allow_live),
         }
+        self.state.live_feeds_enabled = bool(
+            self.feeds.enabled if self.feeds is not None else False
+        )
+
+    def _sync_agent_state_view(self) -> None:
+        snap = self.agent_state
+        self.state.agent_state_loaded_from = snap.loaded_from
+        self.state.agent_state_stale = snap.stale
+        self.state.agent_state_warnings = list(snap.warnings)
 
     async def setup(self) -> None:
         await self.ledger.create_tables()
@@ -112,6 +164,16 @@ class AutonomousWorker:
         self.risk._kill_switch_active = active
         self.state.kill_switch_active = active
         self.state.kill_switch_reason = reason
+
+        # Refresh agent-state (local dir / GitHub / defaults)
+        self.agent_state = self.agent_state_loader.load(force=True)
+        self.risk.max_crypto_combined_pct = self.agent_state.policy.max_crypto_combined_pct
+        self.risk.max_tech_semi_overlap_pct = (
+            self.agent_state.policy.max_tech_semi_overlap_pct
+        )
+        self._sync_agent_state_view()
+        for warning in self.agent_state.warnings:
+            logger.info("agent-state: %s", warning)
 
         if not self.adapters_by_venue:
             self.adapters_by_venue = self._build_adapters()
@@ -155,7 +217,11 @@ class AutonomousWorker:
         adapters: dict[Venue, VenueAdapter] = {}
 
         # Always keep a paper adapter for strategies that prefer it / fallbacks.
-        paper = PaperAdapter(starting_cash_usd=self.settings.starting_paper_equity_usd)
+        # When LIVE_FEEDS_ENABLED, paper fills price off real public quotes.
+        paper = PaperAdapter(
+            starting_cash_usd=self.settings.starting_paper_equity_usd,
+            feeds=self.feeds if self.feeds.enabled else None,
+        )
         adapters[Venue.PAPER] = paper
 
         if mode == ExecutionMode.PAPER:
@@ -435,6 +501,15 @@ class AutonomousWorker:
 
         await self._check_adapter_errors()
         await self._snapshot_equity()
+        # Refresh Phase 4 dashboard fields
+        if self.feeds is not None:
+            self.state.feed_health = self.feeds.health_snapshot()
+            self.state.live_feeds_enabled = self.feeds.enabled
+        portfolio = await self._portfolio_view()
+        self.state.overlap_exposure = {
+            k: (str(v) if isinstance(v, Decimal) else v)
+            for k, v in self.risk.overlap_summary(portfolio).items()
+        }
         return summary
 
     async def _maybe_alert_graduation(self, strategy_id: str, prior_stats: StrategyStats) -> None:
@@ -506,6 +581,16 @@ class AutonomousWorker:
                 order_id=intent.id,
                 kill_switch=verdict.kill_switch_active,
             )
+            with suppress(Exception):
+                self.journal.record_decision(
+                    instrument=intent.symbol,
+                    thesis=intent.rationale or intent.strategy_id,
+                    rationale="; ".join(verdict.reasons),
+                    venue=intent.venue.value,
+                    strategy_id=intent.strategy_id,
+                    approved=False,
+                    as_of=self.agent_state.as_of_raw,
+                )
             return "rejected"
 
         sized = intent.model_copy(
@@ -516,6 +601,16 @@ class AutonomousWorker:
             }
         )
         await self.ledger.save_order_intent(sized)
+        with suppress(Exception):
+            self.journal.record_decision(
+                instrument=intent.symbol,
+                thesis=intent.rationale or intent.strategy_id,
+                rationale="; ".join(verdict.reasons) or "risk approved",
+                venue=intent.venue.value,
+                strategy_id=intent.strategy_id,
+                approved=True,
+                as_of=self.agent_state.as_of_raw,
+            )
 
         pre = await adapter.preflight_order(sized)
         if not pre.ok:
@@ -548,6 +643,24 @@ class AutonomousWorker:
             if isinstance(adapter, PaperAdapter):
                 for pos in await adapter.get_positions():
                     await self.ledger.upsert_position(pos)
+            with suppress(Exception):
+                data_status = (
+                    "live"
+                    if self.feeds is not None and self.feeds.enabled
+                    else "hypothetical"
+                )
+                self.journal.record_fill(
+                    instrument=result.symbol,
+                    venue=result.venue.value,
+                    side=result.side.value,
+                    quantity=result.quantity,
+                    price=result.price,
+                    fee_usd=result.fee_usd,
+                    order_id=result.order_id,
+                    fill_id=result.id,
+                    strategy_id=intent.strategy_id,
+                    data_status=data_status,  # type: ignore[arg-type]
+                )
             return "fill"
 
         submitted = result if result.state == OrderState.SUBMITTED else result.transition(
@@ -556,12 +669,44 @@ class AutonomousWorker:
         await self.ledger.save_order_intent(submitted)
         return "approved"
 
+    async def _collect_exposures(self) -> list[SymbolExposure]:
+        """Cross-venue marked notionals for overlap guards + agent-state holdings."""
+        exposures: list[SymbolExposure] = []
+        for venue, adapter in self.adapters_by_venue.items():
+            try:
+                for pos in await adapter.get_positions():
+                    mv = pos.market_value
+                    if mv is None:
+                        mv = pos.quantity * pos.avg_cost
+                    exposures.append(
+                        SymbolExposure(
+                            symbol=pos.symbol,
+                            notional_usd=abs(mv),
+                            venue=venue.value,
+                        )
+                    )
+            except Exception:
+                continue
+        for holding in self.agent_state.positions:
+            mv = holding.market_value
+            if mv is None:
+                continue
+            exposures.append(
+                SymbolExposure(
+                    symbol=holding.symbol,
+                    notional_usd=abs(mv),
+                    venue=holding.venue or holding.account or "agent-state",
+                )
+            )
+        return exposures
+
     async def _portfolio_view(self) -> SimplePortfolio:
         fallback = self.settings.starting_paper_equity_usd
         portfolio = await self.ledger.get_portfolio(
             self.settings.execution_mode,
             fallback_equity=fallback,
         )
+        exposures = await self._collect_exposures()
         paper = self.adapters_by_venue.get(Venue.PAPER)
         if isinstance(paper, PaperAdapter) and self.settings.execution_mode == ExecutionMode.PAPER:
             equity = paper.equity()
@@ -574,7 +719,9 @@ class AutonomousWorker:
                 closed_trade_count=portfolio.closed_trade_count,
                 net_expectancy_usd=portfolio.net_expectancy_usd,
                 realized_max_drawdown_pct=portfolio.realized_max_drawdown_pct,
+                exposures=exposures,
             )
+        portfolio.exposures = exposures
         return portfolio
 
     async def _snapshot_equity(self) -> None:

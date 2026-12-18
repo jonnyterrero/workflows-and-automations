@@ -1,10 +1,12 @@
 # Deploy autonomous trading worker (Railway)
 
-Phase 3 worker is cloud-ready for 24/7 paper/demo Stage 0 across **all four venues**:
-Kalshi, OKX US, Polymarket US, and Public.com.
+Phase 4 worker is cloud-ready for 24/7 paper/demo Stage 0 across **all four venues**,
+with **agent-state** watchlist/overlap guards and optional **live public market data**
+so paper fills can price off real-world quotes without private API keys.
+
 Build context is the **repository root** (not `trading/worker/` alone).
 
-## Railway setup
+## 5-minute Railway launch (paper + live feeds)
 
 1. New Railway project → **Empty project**.
 2. Add a **PostgreSQL** plugin (optional but recommended for persistence).
@@ -14,9 +16,23 @@ Build context is the **repository root** (not `trading/worker/` alone).
    - **Dockerfile path**: `trading/worker/Dockerfile`
    - Or rely on `trading/worker/railway.toml` (`dockerfilePath = trading/worker/Dockerfile`)
 5. Networking: generate a public domain; health check path `/health`.
-6. Set environment variables (below). Redeploy.
+6. Set the minimum env vars below, then redeploy:
 
-Local paper smoke (no keys — all four strategies):
+```bash
+EXECUTION_MODE=paper
+ENABLED_STRATEGIES=stage0_kalshi,stage0_okx_crypto,stage0_polymarket_us,stage0_public_rebalance
+LIVE_FEEDS_ENABLED=true
+ADMIN_API_TOKEN=<long-random-secret>
+# Optional persistence:
+# DATABASE_URL=<Railway Postgres URL>
+# TRADING_JOURNAL_PATH=/data/trading/journal.jsonl
+# AGENT_STATE_DIR=/data/agent-state   # or AGENT_STATE_REPO=jonnyterrero/agent-state + GITHUB_TOKEN
+```
+
+7. Open the public URL → `/` dashboard should show **Live feeds: ON**, watchlist symbols,
+   and overlap % once the first loop completes. JSON: `/portfolio`, `/journal`, `/status`.
+
+Local paper smoke (no keys — simulated quotes unless live feeds on):
 
 ```bash
 cd trading/worker
@@ -24,10 +40,13 @@ pip install -e ../core -e ../adapters -e ".[dev]"
 export EXECUTION_MODE=paper
 export ENABLED_STRATEGIES=stage0_kalshi,stage0_okx_crypto,stage0_polymarket_us,stage0_public_rebalance
 export DATABASE_URL=sqlite+aiosqlite:///./data/trading_core.db
+export LIVE_FEEDS_ENABLED=true
+export TRADING_JOURNAL_PATH=./data/journal.jsonl
 python -m trading_worker.runner
 ```
 
-Open `http://localhost:8080/` for the mobile-friendly dashboard (venues + per-venue graduation).
+Open `http://localhost:8080/` for the mobile-friendly dashboard (venues, live-feed health,
+agent-state portfolio/overlap, journal).
 
 ## Environment variables
 
@@ -39,12 +58,36 @@ Open `http://localhost:8080/` for the mobile-friendly dashboard (venues + per-ve
 | `ADMIN_API_TOKEN` | **required on Railway** | Bearer token for `POST /admin/reset-kill-switch` |
 | `ALERT_WEBHOOK_URL` | optional | Slack/Discord/generic webhook for kill-switch / graduation / adapter errors |
 | `LIVE_ENABLED` | no | default `false` |
+| `LIVE_FEEDS_ENABLED` | no | default `false`; set `true` for public read-only live quotes on paper fills |
+| `AGENT_STATE_DIR` | no | Local checkout of `jonnyterrero/agent-state` (watchlist/holdings/policy) |
+| `AGENT_STATE_REPO` | no | e.g. `jonnyterrero/agent-state` for read-only GitHub fetch when dir unset |
+| `GITHUB_TOKEN` | no | Optional PAT for private/rate-limited agent-state fetch |
+| `TRADING_JOURNAL_PATH` | no | Append-only `trd-YYYY-MM-DD-NNN` JSONL path; in-memory if unset |
+| `POLYGON_API_KEY` | no | Optional equity quotes; Stooq/Yahoo used when unset |
 | `OKX_ALLOW_LIVE` | no | default `false`; demo uses `OKX_SIMULATED=1` |
 | `KALSHI_ALLOW_PRODUCTION` | no | default `false` |
 | `POLYMARKET_US_ALLOW_LIVE` | no | default `false` |
 | `PUBLIC_ALLOW_LIVE` | no | default `false` |
 | `PORT` | auto | Railway injects this; worker reads it |
 | `POLICY_PATH` | auto | Dockerfile sets `/app/config/public-sleeve-policy.yaml` |
+
+### Live public feeds (Phase 4)
+
+When `LIVE_FEEDS_ENABLED=true`, the paper adapter prices fills from:
+
+- **Crypto:** OKX public ticker → Coinbase public ticker fallback (`BTC`, `ETH`, `SOL`, `UNI`, `ADA`)
+- **Equities/ETFs:** Polygon (if `POLYGON_API_KEY`) → Stooq → Yahoo (`VOO`, `VXUS`, `QQQM`, `SMH`, `NLR`, `GLD`, `IBIT`, `SGOV`, …)
+- **Kalshi:** public REST markets/orderbook (read-only)
+- **Polymarket:** Gamma API `https://gamma-api.polymarket.com/markets` (read-only odds — never order submission)
+
+A single feed timeout falls back to the last cached / simulated quote. Fees & slippage still apply on paper fills.
+
+### agent-state conventions
+
+- `null` policy limits mean **untested**, never unlimited — the loader applies safe Stage 0 defaults.
+- Empty/`null` holdings `as_of` is reported as **stale** on `/portfolio` and the dashboard.
+- Overlap guards: combined crypto cap on `IBIT` + spot crypto; VOO/QQQM/SMH concentration warning.
+- Journal records use `trd-YYYY-MM-DD-NNN` with ISO-8601 timestamps that include a UTC offset.
 
 ### Kalshi Demo
 
@@ -104,12 +147,14 @@ Limit-only / no-options / no-shorting; protected automated-plan symbols are neve
 
 | Path | Purpose |
 |------|---------|
-| `/` | HTML status dashboard (phone-friendly) — 4 venues + graduation |
+| `/` | HTML status dashboard — venues, live feeds, portfolio/overlap, journal |
 | `/health` | Liveness |
-| `/status` | Mode, strategies, venues, equity, kill-switch, strategy errors |
+| `/status` | Mode, strategies, venues, equity, kill-switch, feed health, overlap |
 | `/positions` | Open positions |
 | `/intents` | Recent order intents |
 | `/risk` | Kill-switch, daily PnL, drawdown, Stage 0→1 graduation per venue |
+| `/portfolio` | agent-state watchlist/holdings, `as_of` staleness, crypto & tech/semi overlap % |
+| `/journal` | Recent `trd-*` append-only journal records |
 
 Reset kill switch (cloud requires token):
 
@@ -121,9 +166,11 @@ curl -X POST "$HOST/admin/reset-kill-switch" \
 ## Safety defaults
 
 - `EXECUTION_MODE=paper` until demo credentials are wired
+- `LIVE_FEEDS_ENABLED=false` by default (tests / offline); enable explicitly for live quotes
 - LIVE refused unless `LIVE_ENABLED` + graduation gates + venue live opt-in
 - OKX non-demo refused unless `OKX_ALLOW_LIVE=true`
 - Kalshi production hosts refused unless `KALSHI_ALLOW_PRODUCTION=true`
 - Polymarket US live refused unless `POLYMARKET_US_ALLOW_LIVE=true` (and never via `clob.polymarket.com`)
 - Public.com live refused unless `PUBLIC_ALLOW_LIVE=true`; account `2OG64143` always blocked
+- agent-state `null` limits never treated as unlimited
 - Never commit `.env` or API secrets

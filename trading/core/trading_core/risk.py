@@ -2,6 +2,10 @@
 
 Replaces manual per-order approval with hard programmatic guardrails for
 Stage 0 (paper/demo) and Stage 1 (small-account live) autonomous execution.
+
+Phase 4 adds cross-venue overlap exposure checks (IBIT ∩ spot crypto,
+VOO/QQQM/SMH concentration) using agent-state policy semantics: null limits
+never mean unlimited.
 """
 
 from __future__ import annotations
@@ -10,6 +14,13 @@ from dataclasses import dataclass, field
 from decimal import Decimal
 from typing import Protocol
 
+from trading_core.agent_state import (
+    SAFE_POLICY_DEFAULTS,
+    exposure_pct,
+    is_crypto_overlap_symbol,
+    is_tech_semi_overlap_symbol,
+    normalize_crypto_symbol,
+)
 from trading_core.config import RiskConfig
 from trading_core.models import (
     AssetClass,
@@ -30,6 +41,15 @@ class PortfolioSnapshot(Protocol):
 
 
 @dataclass
+class SymbolExposure:
+    """Marked notional for a symbol on one venue (cross-venue overlap input)."""
+
+    symbol: str
+    notional_usd: Decimal
+    venue: str = "unknown"
+
+
+@dataclass
 class SimplePortfolio:
     """In-memory / ledger-backed portfolio view for risk checks."""
 
@@ -40,6 +60,8 @@ class SimplePortfolio:
     net_expectancy_usd: Decimal = Decimal("0")
     realized_max_drawdown_pct: Decimal = Decimal("0")
     open_symbols: set[str] = field(default_factory=set)
+    # Cross-venue marked notionals for overlap guards (optional)
+    exposures: list[SymbolExposure] = field(default_factory=list)
 
 
 @dataclass
@@ -59,9 +81,22 @@ class RiskEngine:
         config: RiskConfig | None = None,
         *,
         kill_switch_active: bool = False,
+        max_crypto_combined_pct: Decimal | None = None,
+        max_tech_semi_overlap_pct: Decimal | None = None,
     ) -> None:
         self.config = config or RiskConfig()
         self._kill_switch_active = kill_switch_active
+        # agent-state overlap caps (null → safe defaults, never unlimited)
+        self.max_crypto_combined_pct = (
+            max_crypto_combined_pct
+            if max_crypto_combined_pct is not None
+            else SAFE_POLICY_DEFAULTS["max_crypto_combined_pct"]
+        )
+        self.max_tech_semi_overlap_pct = (
+            max_tech_semi_overlap_pct
+            if max_tech_semi_overlap_pct is not None
+            else SAFE_POLICY_DEFAULTS["max_tech_semi_overlap_pct"]
+        )
 
     @property
     def kill_switch_active(self) -> bool:
@@ -139,11 +174,140 @@ class RiskEngine:
             )
         reasons.extend(size_notes)
 
+        # --- Cross-venue overlap exposure (buys only) ---
+        if intent.side == OrderSide.BUY:
+            overlap = self._check_overlap_exposure(
+                intent,
+                portfolio,
+                incremental_notional=sized_notional,
+            )
+            if overlap is not None:
+                if overlap.approved is False:
+                    return overlap
+                reasons.extend(overlap.reasons)
+
         return RiskVerdict.approve(
             intent.id,
             sized_quantity=sized_qty,
             sized_notional_usd=sized_notional,
             notes=reasons or ["ok"],
+        )
+
+    def combined_crypto_exposure_pct(
+        self,
+        portfolio: PortfolioSnapshot | SimplePortfolio,
+        *,
+        incremental_notional: Decimal = Decimal("0"),
+        incremental_symbol: str | None = None,
+    ) -> Decimal:
+        """IBIT + spot crypto (BTC/ETH/SOL/UNI/ADA) as % of equity across venues."""
+        equity = portfolio.equity_usd
+        total = Decimal("0")
+        exposures = getattr(portfolio, "exposures", None) or []
+        for exp in exposures:
+            if is_crypto_overlap_symbol(exp.symbol):
+                total += exp.notional_usd
+        if incremental_symbol and is_crypto_overlap_symbol(incremental_symbol):
+            total += incremental_notional
+        return exposure_pct(total, equity)
+
+    def tech_semi_overlap_pct(
+        self,
+        portfolio: PortfolioSnapshot | SimplePortfolio,
+        *,
+        incremental_notional: Decimal = Decimal("0"),
+        incremental_symbol: str | None = None,
+    ) -> Decimal:
+        """VOO + QQQM + SMH combined concentration % of equity."""
+        equity = portfolio.equity_usd
+        total = Decimal("0")
+        exposures = getattr(portfolio, "exposures", None) or []
+        for exp in exposures:
+            if is_tech_semi_overlap_symbol(exp.symbol):
+                total += exp.notional_usd
+        if incremental_symbol and is_tech_semi_overlap_symbol(incremental_symbol):
+            total += incremental_notional
+        return exposure_pct(total, equity)
+
+    def overlap_summary(
+        self,
+        portfolio: PortfolioSnapshot | SimplePortfolio,
+    ) -> dict[str, Decimal | list[str]]:
+        """Dashboard-friendly overlap percentages."""
+        crypto_syms: list[str] = []
+        tech_syms: list[str] = []
+        exposures = getattr(portfolio, "exposures", None) or []
+        for exp in exposures:
+            sym = exp.symbol.upper()
+            if is_crypto_overlap_symbol(sym):
+                crypto_syms.append(f"{normalize_crypto_symbol(sym)}@{exp.venue}")
+            if is_tech_semi_overlap_symbol(sym):
+                tech_syms.append(f"{sym}@{exp.venue}")
+        return {
+            "crypto_combined_pct": self.combined_crypto_exposure_pct(portfolio),
+            "crypto_combined_cap_pct": self.max_crypto_combined_pct,
+            "tech_semi_overlap_pct": self.tech_semi_overlap_pct(portfolio),
+            "tech_semi_cap_pct": self.max_tech_semi_overlap_pct,
+            "crypto_symbols": sorted(set(crypto_syms)),
+            "tech_semi_symbols": sorted(set(tech_syms)),
+        }
+
+    def _check_overlap_exposure(
+        self,
+        intent: OrderIntent,
+        portfolio: PortfolioSnapshot | SimplePortfolio,
+        *,
+        incremental_notional: Decimal,
+    ) -> RiskVerdict | None:
+        """Hard-reject crypto combined breaches; warn (approve with notes) on tech/semi."""
+        symbol = intent.symbol.upper()
+        notes: list[str] = []
+
+        if is_crypto_overlap_symbol(symbol):
+            pct = self.combined_crypto_exposure_pct(
+                portfolio,
+                incremental_notional=incremental_notional,
+                incremental_symbol=symbol,
+            )
+            if pct > self.max_crypto_combined_pct:
+                return RiskVerdict.reject(
+                    intent.id,
+                    f"crypto_overlap_cap: IBIT+spot combined {pct:.2f}% "
+                    f"> {self.max_crypto_combined_pct}% "
+                    f"(symbol={symbol})",
+                )
+            notes.append(
+                f"crypto_overlap: combined={pct:.2f}% "
+                f"cap={self.max_crypto_combined_pct}%"
+            )
+
+        if is_tech_semi_overlap_symbol(symbol):
+            pct = self.tech_semi_overlap_pct(
+                portfolio,
+                incremental_notional=incremental_notional,
+                incremental_symbol=symbol,
+            )
+            if pct > self.max_tech_semi_overlap_pct:
+                # Concentration warning — approve with note (soft guard for Stage 0)
+                # unless it also blows single-name sizing (already capped above).
+                notes.append(
+                    f"tech_semi_overlap_warning: VOO/QQQM/SMH combined {pct:.2f}% "
+                    f"> {self.max_tech_semi_overlap_pct}% (symbol={symbol})"
+                )
+            else:
+                notes.append(
+                    f"tech_semi_overlap: combined={pct:.2f}% "
+                    f"cap={self.max_tech_semi_overlap_pct}%"
+                )
+
+        if not notes:
+            return None
+        # Signal caller to merge notes into approval (approved sentinel)
+        return RiskVerdict.approve(
+            intent.id,
+            sized_quantity=incremental_notional,  # placeholder; caller ignores
+            sized_notional_usd=incremental_notional,
+            notes=notes,
         )
 
     def _effective_daily_loss_limit(self, equity: Decimal) -> Decimal:

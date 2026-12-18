@@ -1,4 +1,4 @@
-"""Typed stubs expose clear not-implemented contracts."""
+"""Remaining Phase 1 stubs still raise clear not-implemented errors."""
 
 from __future__ import annotations
 
@@ -12,13 +12,18 @@ from trading_adapters.public import PublicAdapter
 
 
 @pytest.mark.asyncio
-async def test_stubs_raise_adapter_error() -> None:
-    for adapter in (OKXUSAdapter(), PolymarketUSAdapter(), PublicAdapter()):
+async def test_remaining_stubs_raise_adapter_error() -> None:
+    for adapter in (PolymarketUSAdapter(), PublicAdapter()):
         with pytest.raises(AdapterError, match="Phase 1 stub"):
             await adapter.get_balance()
 
 
-def test_stub_venues() -> None:
+def test_venues() -> None:
     assert OKXUSAdapter.venue == Venue.OKX_US
     assert PolymarketUSAdapter.venue == Venue.POLYMARKET_US
     assert PublicAdapter.venue == Venue.PUBLIC
+
+
+def test_okx_requires_credentials() -> None:
+    with pytest.raises(AdapterError, match="credentials missing"):
+        OKXUSAdapter(api_key="", secret_key="", passphrase="")

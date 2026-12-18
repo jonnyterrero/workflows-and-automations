@@ -143,13 +143,36 @@ class PlatformSettings(BaseSettings):
     health_host: str = "0.0.0.0"
     health_port: int = 8080
     starting_paper_equity_usd: Decimal = Decimal("1000")
+    # ENABLED_STRATEGIES preferred; STRATEGY_IDS kept for Phase 1 compat
+    enabled_strategies: str = ""
     strategy_ids: str = "stage0_demo"
     live_enabled: bool = False  # LIVE_ENABLED / mirrors RISK_LIVE_ENABLED
     kalshi_allow_production: bool = False
+    okx_allow_live: bool = False
     policy_path: str = str(DEFAULT_POLICY_PATH)
+    admin_api_token: str = ""
+    alert_webhook_url: str = ""
+    cloud_mode: bool = False  # CLOUD_MODE / RAILWAY_ENVIRONMENT present
+    adapter_error_alert_threshold: int = 3
 
     def risk_config(self) -> RiskConfig:
         return RiskConfig(live_enabled=self.live_enabled or RiskConfig().live_enabled)
+
+    def resolved_strategy_ids(self) -> list[str]:
+        raw = self.enabled_strategies.strip() or self.strategy_ids.strip() or "stage0_demo"
+        return [s.strip() for s in raw.split(",") if s.strip()]
+
+    def is_cloud(self) -> bool:
+        import os
+
+        if self.cloud_mode:
+            return True
+        return bool(
+            os.getenv("RAILWAY_ENVIRONMENT")
+            or os.getenv("RAILWAY_SERVICE_NAME")
+            or os.getenv("RENDER")
+            or os.getenv("CLOUD_MODE", "").lower() in ("1", "true", "yes")
+        )
 
 
 def load_protected_symbols_from_policy(path: Path | str | None = None) -> frozenset[str]:

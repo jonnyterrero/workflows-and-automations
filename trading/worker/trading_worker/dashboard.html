@@ -1,0 +1,157 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Trading Worker</title>
+  <style>
+    :root {
+      --bg: #0f1419;
+      --panel: #1a2332;
+      --text: #e7ecf3;
+      --muted: #8b9bb4;
+      --ok: #3dd68c;
+      --warn: #f5a524;
+      --bad: #f31260;
+      --line: #2a3548;
+      --accent: #6ea8fe;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: "Segoe UI", system-ui, -apple-system, sans-serif;
+      background: radial-gradient(1200px 600px at 10% -10%, #1b2a44 0%, var(--bg) 55%);
+      color: var(--text);
+      min-height: 100vh;
+    }
+    header {
+      padding: 1.25rem 1rem 0.5rem;
+      max-width: 960px;
+      margin: 0 auto;
+    }
+    h1 { font-size: 1.35rem; margin: 0 0 0.25rem; letter-spacing: 0.02em; }
+    .sub { color: var(--muted); font-size: 0.9rem; }
+    main {
+      max-width: 960px;
+      margin: 0 auto;
+      padding: 0.75rem 1rem 2rem;
+      display: grid;
+      gap: 0.75rem;
+    }
+    .grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+      gap: 0.75rem;
+    }
+    .card {
+      background: color-mix(in srgb, var(--panel) 92%, black);
+      border: 1px solid var(--line);
+      border-radius: 12px;
+      padding: 0.9rem 1rem;
+    }
+    .label { color: var(--muted); font-size: 0.75rem; text-transform: uppercase; letter-spacing: 0.06em; }
+    .value { font-size: 1.25rem; font-weight: 650; margin-top: 0.35rem; word-break: break-word; }
+    .ok { color: var(--ok); }
+    .warn { color: var(--warn); }
+    .bad { color: var(--bad); }
+    table { width: 100%; border-collapse: collapse; font-size: 0.9rem; }
+    th, td { text-align: left; padding: 0.45rem 0.35rem; border-bottom: 1px solid var(--line); }
+    th { color: var(--muted); font-weight: 600; font-size: 0.75rem; text-transform: uppercase; }
+    .pill {
+      display: inline-block;
+      padding: 0.15rem 0.55rem;
+      border-radius: 999px;
+      border: 1px solid var(--line);
+      font-size: 0.8rem;
+    }
+    .footer { color: var(--muted); font-size: 0.8rem; text-align: center; padding: 1rem; }
+    a { color: var(--accent); }
+    @media (max-width: 600px) {
+      h1 { font-size: 1.15rem; }
+      .value { font-size: 1.05rem; }
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <h1>Autonomous Trading Worker</h1>
+    <div class="sub">Stage 0 multi-venue status · refreshes every 15s</div>
+  </header>
+  <main>
+    <section class="grid" id="kpi"></section>
+    <section class="card">
+      <div class="label">Active strategies</div>
+      <div id="strategies" style="margin-top:0.6rem"></div>
+    </section>
+    <section class="card">
+      <div class="label">Graduation progress</div>
+      <div style="overflow-x:auto;margin-top:0.5rem">
+        <table>
+          <thead>
+            <tr><th>Strategy</th><th>Trades</th><th>Expectancy</th><th>Ready</th></tr>
+          </thead>
+          <tbody id="grad"></tbody>
+        </table>
+      </div>
+    </section>
+    <section class="card">
+      <div class="label">Recent intents</div>
+      <div style="overflow-x:auto;margin-top:0.5rem">
+        <table>
+          <thead>
+            <tr><th>Strategy</th><th>Symbol</th><th>Side</th><th>State</th></tr>
+          </thead>
+          <tbody id="intents"></tbody>
+        </table>
+      </div>
+    </section>
+  </main>
+  <div class="footer">
+    JSON: <a href="/status">/status</a> · <a href="/health">/health</a> ·
+    <a href="/positions">/positions</a> · <a href="/risk">/risk</a>
+  </div>
+  <script>
+    async function load() {
+      const [status, risk, intents] = await Promise.all([
+        fetch("/status").then(r => r.json()),
+        fetch("/risk").then(r => r.json()),
+        fetch("/intents?limit=8").then(r => r.json()),
+      ]);
+      const ks = status.kill_switch || {};
+      const kpi = document.getElementById("kpi");
+      kpi.innerHTML = `
+        <div class="card"><div class="label">Mode</div><div class="value">${status.mode}</div></div>
+        <div class="card"><div class="label">Running</div><div class="value ${status.running ? "ok" : "warn"}">${status.running}</div></div>
+        <div class="card"><div class="label">Equity</div><div class="value">$${status.equity_usd}</div></div>
+        <div class="card"><div class="label">Cash</div><div class="value">$${status.cash_usd}</div></div>
+        <div class="card"><div class="label">Loops</div><div class="value">${status.loops_completed}</div></div>
+        <div class="card"><div class="label">Kill switch</div><div class="value ${ks.active ? "bad" : "ok"}">${ks.active ? "TRIPPED" : "ok"}</div></div>
+        <div class="card"><div class="label">Daily PnL</div><div class="value">${risk.daily_pnl_usd}</div></div>
+        <div class="card"><div class="label">Drawdown</div><div class="value">${risk.drawdown_pct}%</div></div>
+      `;
+      document.getElementById("strategies").innerHTML = (status.active_strategies || [])
+        .map(s => `<span class="pill">${s}</span>`).join(" ") || "<span class='sub'>none</span>";
+      const gradBody = document.getElementById("grad");
+      const grads = (risk.graduation || []);
+      gradBody.innerHTML = grads.length ? grads.map(g => `
+        <tr>
+          <td>${g.strategy_id}</td>
+          <td>${g.trade_count}/${g.min_trades}</td>
+          <td>${g.net_expectancy_usd}</td>
+          <td class="${g.ready ? "ok" : "warn"}">${g.ready}</td>
+        </tr>`).join("") : `<tr><td colspan="4" class="sub">No strategy stats yet</td></tr>`;
+      const intentBody = document.getElementById("intents");
+      const rows = (intents.intents || []);
+      intentBody.innerHTML = rows.length ? rows.map(i => `
+        <tr>
+          <td>${i.strategy_id}</td>
+          <td>${i.symbol}</td>
+          <td>${i.side}</td>
+          <td>${i.state}</td>
+        </tr>`).join("") : `<tr><td colspan="4" class="sub">No intents yet</td></tr>`;
+    }
+    load().catch(console.error);
+    setInterval(() => load().catch(console.error), 15000);
+  </script>
+</body>
+</html>

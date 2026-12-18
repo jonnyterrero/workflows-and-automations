@@ -75,20 +75,24 @@
 <body>
   <header>
     <h1>Autonomous Trading Worker</h1>
-    <div class="sub">Stage 0 multi-venue status · refreshes every 15s</div>
+    <div class="sub">Stage 0 · Kalshi · OKX US · Polymarket US · Public.com · refreshes every 15s</div>
   </header>
   <main>
     <section class="grid" id="kpi"></section>
+    <section class="card">
+      <div class="label">Venues</div>
+      <div id="venues" style="margin-top:0.6rem"></div>
+    </section>
     <section class="card">
       <div class="label">Active strategies</div>
       <div id="strategies" style="margin-top:0.6rem"></div>
     </section>
     <section class="card">
-      <div class="label">Graduation progress</div>
+      <div class="label">Graduation progress (per venue)</div>
       <div style="overflow-x:auto;margin-top:0.5rem">
         <table>
           <thead>
-            <tr><th>Strategy</th><th>Trades</th><th>Expectancy</th><th>Ready</th></tr>
+            <tr><th>Strategy</th><th>Venue</th><th>Trades</th><th>Expectancy</th><th>Ready</th></tr>
           </thead>
           <tbody id="grad"></tbody>
         </table>
@@ -129,6 +133,14 @@
         <div class="card"><div class="label">Daily PnL</div><div class="value">${risk.daily_pnl_usd}</div></div>
         <div class="card"><div class="label">Drawdown</div><div class="value">${risk.drawdown_pct}%</div></div>
       `;
+      const venueMap = status.venues || {};
+      const venueOrder = ["kalshi", "okx_us", "polymarket_us", "public", "paper"];
+      document.getElementById("venues").innerHTML = venueOrder.map(name => {
+        const v = venueMap[name] || {};
+        const wired = v.wired ? "ok" : "warn";
+        const live = v.allow_live ? " · live-opt-in" : "";
+        return `<span class="pill ${wired}">${name}${v.wired ? " ✓" : ""}${live}</span>`;
+      }).join(" ") || "<span class='sub'>none</span>";
       document.getElementById("strategies").innerHTML = (status.active_strategies || [])
         .map(s => `<span class="pill">${s}</span>`).join(" ") || "<span class='sub'>none</span>";
       const gradBody = document.getElementById("grad");
@@ -136,10 +148,11 @@
       gradBody.innerHTML = grads.length ? grads.map(g => `
         <tr>
           <td>${g.strategy_id}</td>
+          <td>${g.venue || "—"}</td>
           <td>${g.trade_count}/${g.min_trades}</td>
           <td>${g.net_expectancy_usd}</td>
           <td class="${g.ready ? "ok" : "warn"}">${g.ready}</td>
-        </tr>`).join("") : `<tr><td colspan="4" class="sub">No strategy stats yet</td></tr>`;
+        </tr>`).join("") : `<tr><td colspan="5" class="sub">No strategy stats yet</td></tr>`;
       const intentBody = document.getElementById("intents");
       const rows = (intents.intents || []);
       intentBody.innerHTML = rows.length ? rows.map(i => `

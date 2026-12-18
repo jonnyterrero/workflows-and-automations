@@ -149,11 +149,16 @@ class PlatformSettings(BaseSettings):
     live_enabled: bool = False  # LIVE_ENABLED / mirrors RISK_LIVE_ENABLED
     kalshi_allow_production: bool = False
     okx_allow_live: bool = False
+    polymarket_us_allow_live: bool = False
+    public_allow_live: bool = False
     policy_path: str = str(DEFAULT_POLICY_PATH)
     admin_api_token: str = ""
     alert_webhook_url: str = ""
     cloud_mode: bool = False  # CLOUD_MODE / RAILWAY_ENVIRONMENT present
     adapter_error_alert_threshold: int = 3
+    # Optional bridge inputs for stage0_public_rebalance (JSON file paths)
+    public_bridge_batch_path: str = ""
+    public_intelligence_signals_path: str = ""
 
     def risk_config(self) -> RiskConfig:
         return RiskConfig(live_enabled=self.live_enabled or RiskConfig().live_enabled)

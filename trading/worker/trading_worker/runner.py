@@ -14,6 +14,8 @@ from trading_adapters.base import AdapterError, VenueAdapter
 from trading_adapters.kalshi import KalshiAdapter
 from trading_adapters.okx_us import OKXUSAdapter
 from trading_adapters.paper import PaperAdapter
+from trading_adapters.polymarket_us import PolymarketUSAdapter
+from trading_adapters.public import PublicAdapter
 from trading_core.config import PlatformSettings, RiskConfig, load_protected_symbols_from_policy
 from trading_core.ledger import Ledger
 from trading_core.models import ExecutionMode, Fill, OrderIntent, OrderState, Venue
@@ -23,6 +25,8 @@ from trading_worker.alerts import AlertNotifier
 from trading_worker.strategies.stage0_demo import Stage0DemoStrategy
 from trading_worker.strategies.stage0_kalshi import Stage0KalshiStrategy
 from trading_worker.strategies.stage0_okx_crypto import Stage0OkxCryptoStrategy
+from trading_worker.strategies.stage0_polymarket_us import Stage0PolymarketUSStrategy
+from trading_worker.strategies.stage0_public_rebalance import Stage0PublicRebalanceStrategy
 from trading_worker.strategy import Strategy
 
 logger = logging.getLogger("trading_worker")
@@ -34,6 +38,7 @@ class WorkerState:
     def __init__(self) -> None:
         self.mode: ExecutionMode = ExecutionMode.PAPER
         self.active_strategies: list[str] = []
+        self.active_venues: list[str] = []
         self.kill_switch_active: bool = False
         self.kill_switch_reason: str | None = None
         self.equity_usd: Decimal = Decimal(0)
@@ -45,6 +50,13 @@ class WorkerState:
         self.strategy_errors: dict[str, str] = {}
         self.running: bool = False
         self.graduation_alerted: set[str] = set()
+        # Per-venue live opt-in flags surfaced on /status and /risk
+        self.venue_live_flags: dict[str, bool] = {
+            Venue.KALSHI.value: False,
+            Venue.OKX_US.value: False,
+            Venue.POLYMARKET_US.value: False,
+            Venue.PUBLIC.value: False,
+        }
 
 
 class AutonomousWorker:
@@ -81,6 +93,18 @@ class AutonomousWorker:
         self._intent_lock = asyncio.Lock()
         self.state.mode = self.settings.execution_mode
         self.state.active_strategies = [s.id for s in self.strategies]
+        self._sync_venue_state()
+
+    def _sync_venue_state(self) -> None:
+        self.state.active_venues = [v.value for v in self.adapters_by_venue]
+        self.state.venue_live_flags = {
+            Venue.KALSHI.value: bool(self.settings.kalshi_allow_production),
+            Venue.OKX_US.value: bool(
+                self.settings.okx_allow_live or self.settings.live_enabled
+            ),
+            Venue.POLYMARKET_US.value: bool(self.settings.polymarket_us_allow_live),
+            Venue.PUBLIC.value: bool(self.settings.public_allow_live),
+        }
 
     async def setup(self) -> None:
         await self.ledger.create_tables()
@@ -100,6 +124,7 @@ class AutonomousWorker:
         if not self.strategies:
             self.strategies = self._build_strategies()
             self.state.active_strategies = [s.id for s in self.strategies]
+        self._sync_venue_state()
 
         # Seed paper equity snapshot if empty
         portfolio = await self.ledger.get_portfolio(
@@ -160,6 +185,26 @@ class AutonomousWorker:
                 except AdapterError as exc:
                     logger.warning("OKX adapter unavailable: %s", exc)
 
+            if os.getenv("POLYMARKET_US_KEY_ID") or os.getenv("POLYMARKET_US_API_KEY"):
+                try:
+                    adapters[Venue.POLYMARKET_US] = PolymarketUSAdapter(
+                        allow_live=self.settings.polymarket_us_allow_live,
+                        mode=mode,
+                        dry_run=(mode != ExecutionMode.LIVE or not self.settings.polymarket_us_allow_live),
+                    )
+                except AdapterError as exc:
+                    logger.warning("Polymarket US adapter unavailable: %s", exc)
+
+            if os.getenv("PUBLIC_API_TOKEN") or os.getenv("PUBLIC_API_SECRET_KEY"):
+                try:
+                    adapters[Venue.PUBLIC] = PublicAdapter(
+                        allow_live=self.settings.public_allow_live or self.settings.live_enabled,
+                        mode=mode,
+                        policy_path=self.settings.policy_path,
+                    )
+                except AdapterError as exc:
+                    logger.warning("Public.com adapter unavailable: %s", exc)
+
         if mode == ExecutionMode.LIVE and not self.settings.live_enabled:
             logger.error("LIVE mode requested but live_enabled=false; paper-only adapters")
             return {Venue.PAPER: paper}
@@ -188,9 +233,53 @@ class AutonomousWorker:
                 built.append(Stage0KalshiStrategy(mode=mode))
             elif key in ("stage0_okx_crypto", "okx_crypto", "okx"):
                 built.append(Stage0OkxCryptoStrategy(mode=mode))
+            elif key in ("stage0_polymarket_us", "polymarket_us", "polymarket"):
+                kalshi = self.adapters_by_venue.get(Venue.KALSHI)
+                # In paper mode, reuse PaperAdapter as the optional cross-venue peer.
+                if kalshi is None and mode == ExecutionMode.PAPER:
+                    kalshi = self.adapters_by_venue.get(Venue.PAPER)
+                built.append(
+                    Stage0PolymarketUSStrategy(
+                        mode=mode,
+                        kalshi_adapter=kalshi,
+                    )
+                )
+            elif key in ("stage0_public_rebalance", "public_rebalance", "public"):
+                strategy = Stage0PublicRebalanceStrategy(
+                    mode=mode,
+                    protected_symbols=load_protected_symbols_from_policy(
+                        self.settings.policy_path
+                    ),
+                )
+                batch = self._load_json_path(self.settings.public_bridge_batch_path)
+                if batch is not None:
+                    strategy.set_bridge_batch(batch)
+                signals = self._load_json_path(self.settings.public_intelligence_signals_path)
+                if isinstance(signals, list):
+                    strategy.set_intelligence_signals(signals)
+                elif isinstance(signals, dict) and "signals" in signals:
+                    strategy.set_intelligence_signals(list(signals.get("signals") or []))
+                built.append(strategy)
             else:
                 logger.warning("unknown strategy id %s — skipped", sid)
         return built or [Stage0DemoStrategy(mode=mode)]
+
+    @staticmethod
+    def _load_json_path(path: str) -> Any | None:
+        if not path:
+            return None
+        import json
+        from pathlib import Path
+
+        p = Path(path)
+        if not p.is_file():
+            logger.warning("bridge input path not found: %s", path)
+            return None
+        try:
+            return json.loads(p.read_text())
+        except Exception as exc:
+            logger.warning("failed to load bridge JSON %s: %s", path, exc)
+            return None
 
     def _adapter_for(self, intent: OrderIntent) -> VenueAdapter:
         adapter = self.adapters_by_venue.get(intent.venue)
@@ -210,6 +299,10 @@ class AutonomousWorker:
             return self.adapters_by_venue[Venue.KALSHI]
         if "okx" in sid and Venue.OKX_US in self.adapters_by_venue:
             return self.adapters_by_venue[Venue.OKX_US]
+        if "polymarket" in sid and Venue.POLYMARKET_US in self.adapters_by_venue:
+            return self.adapters_by_venue[Venue.POLYMARKET_US]
+        if "public" in sid and Venue.PUBLIC in self.adapters_by_venue:
+            return self.adapters_by_venue[Venue.PUBLIC]
         if self.adapter is not None:
             return self.adapter
         return next(iter(self.adapters_by_venue.values()))

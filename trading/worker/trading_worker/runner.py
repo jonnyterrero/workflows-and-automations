@@ -1,4 +1,4 @@
-"""24/7 async worker: Strategy -> RiskEngine -> Ledger -> Adapter."""
+"""24/7 async worker: multi-strategy Strategy -> RiskEngine -> Ledger -> Adapter."""
 
 from __future__ import annotations
 
@@ -12,20 +12,24 @@ from typing import Any
 
 from trading_adapters.base import AdapterError, VenueAdapter
 from trading_adapters.kalshi import KalshiAdapter
+from trading_adapters.okx_us import OKXUSAdapter
 from trading_adapters.paper import PaperAdapter
 from trading_core.config import PlatformSettings, RiskConfig, load_protected_symbols_from_policy
 from trading_core.ledger import Ledger
-from trading_core.models import ExecutionMode, Fill, OrderIntent, OrderState
+from trading_core.models import ExecutionMode, Fill, OrderIntent, OrderState, Venue
 from trading_core.risk import RiskEngine, SimplePortfolio, StrategyStats
 
+from trading_worker.alerts import AlertNotifier
 from trading_worker.strategies.stage0_demo import Stage0DemoStrategy
+from trading_worker.strategies.stage0_kalshi import Stage0KalshiStrategy
+from trading_worker.strategies.stage0_okx_crypto import Stage0OkxCryptoStrategy
 from trading_worker.strategy import Strategy
 
 logger = logging.getLogger("trading_worker")
 
 
 class WorkerState:
-    """Shared observability state for /health and /status."""
+    """Shared observability state for /health, /status, /risk, and dashboard."""
 
     def __init__(self) -> None:
         self.mode: ExecutionMode = ExecutionMode.PAPER
@@ -34,9 +38,13 @@ class WorkerState:
         self.kill_switch_reason: str | None = None
         self.equity_usd: Decimal = Decimal(0)
         self.cash_usd: Decimal = Decimal(0)
+        self.daily_pnl_usd: Decimal = Decimal(0)
+        self.drawdown_pct: Decimal = Decimal(0)
         self.loops_completed: int = 0
         self.last_error: str | None = None
+        self.strategy_errors: dict[str, str] = {}
         self.running: bool = False
+        self.graduation_alerted: set[str] = set()
 
 
 class AutonomousWorker:
@@ -47,8 +55,10 @@ class AutonomousWorker:
         ledger: Ledger | None = None,
         risk_engine: RiskEngine | None = None,
         adapter: VenueAdapter | None = None,
+        adapters: dict[Venue, VenueAdapter] | None = None,
         strategies: list[Strategy] | None = None,
         state: WorkerState | None = None,
+        alerts: AlertNotifier | None = None,
     ) -> None:
         self.settings = settings or PlatformSettings()
         self.ledger = ledger or Ledger(self.settings.database_url)
@@ -58,10 +68,17 @@ class AutonomousWorker:
             protected_symbols=protected,
         )
         self.risk = risk_engine or RiskEngine(risk_cfg)
-        self.adapter = adapter
+        self.adapters_by_venue: dict[Venue, VenueAdapter] = dict(adapters or {})
+        self.adapter = adapter  # primary / default adapter (Phase 1 compat)
         self.strategies = strategies or []
         self.state = state or WorkerState()
+        self.alerts = alerts or AlertNotifier(
+            self.settings.alert_webhook_url or None,
+        )
         self._stop = asyncio.Event()
+        # Serialize Risk → Ledger → Adapter so concurrent strategies cannot race
+        # shared paper cash / SQLite unique keys.
+        self._intent_lock = asyncio.Lock()
         self.state.mode = self.settings.execution_mode
         self.state.active_strategies = [s.id for s in self.strategies]
 
@@ -72,16 +89,16 @@ class AutonomousWorker:
         self.state.kill_switch_active = active
         self.state.kill_switch_reason = reason
 
+        if not self.adapters_by_venue:
+            self.adapters_by_venue = self._build_adapters()
         if self.adapter is None:
-            self.adapter = self._build_adapter()
+            self.adapter = (
+                self.adapters_by_venue.get(Venue.PAPER)
+                or next(iter(self.adapters_by_venue.values()), None)
+            )
 
         if not self.strategies:
-            self.strategies = [
-                Stage0DemoStrategy(
-                    mode=self.settings.execution_mode,
-                    symbol=os.getenv("STAGE0_SYMBOL"),
-                )
-            ]
+            self.strategies = self._build_strategies()
             self.state.active_strategies = [s.id for s in self.strategies]
 
         # Seed paper equity snapshot if empty
@@ -102,29 +119,100 @@ class AutonomousWorker:
             self.state.cash_usd = starting
         else:
             self.state.equity_usd = portfolio.equity_usd
-            if isinstance(self.adapter, PaperAdapter):
+            paper = self.adapters_by_venue.get(Venue.PAPER)
+            if isinstance(paper, PaperAdapter):
+                self.state.cash_usd = paper.cash
+            elif isinstance(self.adapter, PaperAdapter):
                 self.state.cash_usd = self.adapter.cash
 
-    def _build_adapter(self) -> VenueAdapter:
+    def _build_adapters(self) -> dict[Venue, VenueAdapter]:
         mode = self.settings.execution_mode
+        adapters: dict[Venue, VenueAdapter] = {}
+
+        # Always keep a paper adapter for strategies that prefer it / fallbacks.
+        paper = PaperAdapter(starting_cash_usd=self.settings.starting_paper_equity_usd)
+        adapters[Venue.PAPER] = paper
+
         if mode == ExecutionMode.PAPER:
-            return PaperAdapter(starting_cash_usd=self.settings.starting_paper_equity_usd)
-        if mode == ExecutionMode.DEMO:
-            # Prefer Kalshi demo when credentials exist; otherwise paper
+            return adapters
+
+        if mode in (ExecutionMode.DEMO, ExecutionMode.LIVE):
             if os.getenv("KALSHI_API_KEY_ID") and (
                 os.getenv("KALSHI_PRIVATE_KEY_PEM") or os.getenv("KALSHI_PRIVATE_KEY_PATH")
             ):
-                return KalshiAdapter(
-                    allow_production=self.settings.kalshi_allow_production,
-                    mode=ExecutionMode.DEMO,
+                try:
+                    adapters[Venue.KALSHI] = KalshiAdapter(
+                        allow_production=self.settings.kalshi_allow_production,
+                        mode=ExecutionMode.DEMO
+                        if mode == ExecutionMode.DEMO
+                        else ExecutionMode.LIVE,
+                    )
+                except AdapterError as exc:
+                    logger.warning("Kalshi adapter unavailable: %s", exc)
+
+            if os.getenv("OKX_API_KEY") or os.getenv("OKX_US_API_KEY"):
+                try:
+                    adapters[Venue.OKX_US] = OKXUSAdapter(
+                        allow_live=self.settings.okx_allow_live or self.settings.live_enabled,
+                        simulated=(mode != ExecutionMode.LIVE),
+                        mode=mode,
+                    )
+                except AdapterError as exc:
+                    logger.warning("OKX adapter unavailable: %s", exc)
+
+        if mode == ExecutionMode.LIVE and not self.settings.live_enabled:
+            logger.error("LIVE mode requested but live_enabled=false; paper-only adapters")
+            return {Venue.PAPER: paper}
+
+        if len(adapters) == 1:
+            logger.warning(
+                "%s mode without venue credentials; using PaperAdapter only",
+                mode.value,
+            )
+        return adapters
+
+    def _build_strategies(self) -> list[Strategy]:
+        mode = self.settings.execution_mode
+        ids = self.settings.resolved_strategy_ids()
+        built: list[Strategy] = []
+        for sid in ids:
+            key = sid.strip().lower()
+            if key in ("stage0_demo", "demo"):
+                built.append(
+                    Stage0DemoStrategy(
+                        mode=mode,
+                        symbol=os.getenv("STAGE0_SYMBOL"),
+                    )
                 )
-            logger.warning("DEMO mode without Kalshi credentials; falling back to PaperAdapter")
-            return PaperAdapter(starting_cash_usd=self.settings.starting_paper_equity_usd)
-        # LIVE refused unless explicitly enabled — still construct paper as fail-safe
-        if not self.settings.live_enabled:
-            logger.error("LIVE mode requested but live_enabled=false; using PaperAdapter")
-            return PaperAdapter(starting_cash_usd=self.settings.starting_paper_equity_usd)
-        raise AdapterError("LIVE venue selection not implemented in Phase 1; use PAPER or DEMO")
+            elif key in ("stage0_kalshi", "kalshi"):
+                built.append(Stage0KalshiStrategy(mode=mode))
+            elif key in ("stage0_okx_crypto", "okx_crypto", "okx"):
+                built.append(Stage0OkxCryptoStrategy(mode=mode))
+            else:
+                logger.warning("unknown strategy id %s — skipped", sid)
+        return built or [Stage0DemoStrategy(mode=mode)]
+
+    def _adapter_for(self, intent: OrderIntent) -> VenueAdapter:
+        adapter = self.adapters_by_venue.get(intent.venue)
+        if adapter is not None:
+            return adapter
+        # Paper strategies often target Venue.PAPER even in demo
+        if Venue.PAPER in self.adapters_by_venue:
+            return self.adapters_by_venue[Venue.PAPER]
+        if self.adapter is not None:
+            return self.adapter
+        raise AdapterError(f"no adapter registered for venue {intent.venue}")
+
+    def _quote_adapter_for(self, strategy: Strategy) -> VenueAdapter:
+        """Pick the best venue adapter for a strategy's on_tick quotes."""
+        sid = strategy.id.lower()
+        if "kalshi" in sid and Venue.KALSHI in self.adapters_by_venue:
+            return self.adapters_by_venue[Venue.KALSHI]
+        if "okx" in sid and Venue.OKX_US in self.adapters_by_venue:
+            return self.adapters_by_venue[Venue.OKX_US]
+        if self.adapter is not None:
+            return self.adapter
+        return next(iter(self.adapters_by_venue.values()))
 
     def request_stop(self) -> None:
         self._stop.set()
@@ -133,9 +221,10 @@ class AutonomousWorker:
         await self.setup()
         self.state.running = True
         logger.info(
-            "worker started mode=%s strategies=%s interval=%ss",
+            "worker started mode=%s strategies=%s venues=%s interval=%ss",
             self.settings.execution_mode.value,
             self.state.active_strategies,
+            [v.value for v in self.adapters_by_venue],
             self.settings.loop_interval_seconds,
         )
         try:
@@ -156,16 +245,25 @@ class AutonomousWorker:
                     continue
         finally:
             self.state.running = False
-            if self.adapter is not None:
-                await self.adapter.aclose()
+            for adapter in self.adapters_by_venue.values():
+                with suppress(Exception):
+                    await adapter.aclose()
+            with suppress(Exception):
+                await self.alerts.aclose()
             await self.ledger.dispose()
             logger.info("worker stopped after %s loops", self.state.loops_completed)
 
     async def run_once(self) -> dict[str, Any]:
-        assert self.adapter is not None
         mode = self.settings.execution_mode
         portfolio = await self._portfolio_view()
         self.state.equity_usd = portfolio.equity_usd
+        self.state.daily_pnl_usd = portfolio.daily_pnl_usd
+        peak = portfolio.peak_equity_usd or portfolio.equity_usd
+        if peak > 0:
+            self.state.drawdown_pct = max(
+                Decimal(0),
+                (peak - portfolio.equity_usd) / peak * Decimal(100),
+            )
         self.state.kill_switch_active = self.risk.kill_switch_active
 
         summary: dict[str, Any] = {
@@ -173,17 +271,39 @@ class AutonomousWorker:
             "approved": 0,
             "rejected": 0,
             "fills": 0,
+            "strategy_errors": {},
         }
 
-        for strategy in self.strategies:
+        # Run strategies concurrently; isolate failures per strategy.
+        async def _run_strategy(strategy: Strategy) -> dict[str, Any]:
             run_id = await self.ledger.start_strategy_run(strategy.id, mode)
             stats = await self.ledger.get_strategy_stats(strategy.id)
-            intents = await strategy.on_tick(adapter=self.adapter, portfolio=portfolio)
-            summary["proposed"] += len(intents)
+            adapter = self._quote_adapter_for(strategy)
+            try:
+                intents = await strategy.on_tick(adapter=adapter, portfolio=portfolio)
+            except Exception as exc:
+                msg = str(exc)
+                self.state.strategy_errors[strategy.id] = msg
+                await self.ledger.finish_strategy_run(
+                    run_id,
+                    status="error",
+                    notes=msg[:500],
+                )
+                logger.exception("strategy %s failed", strategy.id)
+                return {
+                    "strategy_id": strategy.id,
+                    "error": msg,
+                    "proposed": 0,
+                    "approved": 0,
+                    "rejected": 0,
+                    "fills": 0,
+                }
 
+            self.state.strategy_errors.pop(strategy.id, None)
             approved = rejected = fills = 0
             for intent in intents:
-                result = await self._process_intent(intent, portfolio, stats)
+                async with self._intent_lock:
+                    result = await self._process_intent(intent, portfolio, stats)
                 if result == "approved":
                     approved += 1
                 elif result == "fill":
@@ -199,13 +319,54 @@ class AutonomousWorker:
                 intents_rejected=rejected,
                 fills_count=fills,
             )
-            summary["approved"] += approved
-            summary["rejected"] += rejected
-            summary["fills"] += fills
+            await self._maybe_alert_graduation(strategy.id, stats)
+            return {
+                "strategy_id": strategy.id,
+                "proposed": len(intents),
+                "approved": approved,
+                "rejected": rejected,
+                "fills": fills,
+            }
 
-        # Refresh equity snapshot
+        results = await asyncio.gather(
+            *[_run_strategy(s) for s in self.strategies],
+            return_exceptions=False,
+        )
+        for result in results:
+            if result.get("error"):
+                summary["strategy_errors"][result["strategy_id"]] = result["error"]
+            summary["proposed"] += int(result.get("proposed") or 0)
+            summary["approved"] += int(result.get("approved") or 0)
+            summary["rejected"] += int(result.get("rejected") or 0)
+            summary["fills"] += int(result.get("fills") or 0)
+
+        await self._check_adapter_errors()
         await self._snapshot_equity()
         return summary
+
+    async def _maybe_alert_graduation(self, strategy_id: str, prior_stats: StrategyStats) -> None:
+        cfg = self.risk.config
+        stats = await self.ledger.get_strategy_stats(strategy_id)
+        ready = (
+            stats.trade_count >= cfg.graduation_min_trades
+            and stats.net_expectancy_usd >= cfg.graduation_min_expectancy_usd
+            and stats.max_drawdown_pct <= cfg.graduation_max_drawdown_pct
+        )
+        if ready and strategy_id not in self.state.graduation_alerted:
+            self.state.graduation_alerted.add(strategy_id)
+            await self.alerts.graduation(
+                strategy_id,
+                trade_count=stats.trade_count,
+                net_expectancy_usd=str(stats.net_expectancy_usd),
+            )
+        _ = prior_stats
+
+    async def _check_adapter_errors(self) -> None:
+        threshold = self.settings.adapter_error_alert_threshold
+        for venue, adapter in self.adapters_by_venue.items():
+            streak = getattr(adapter, "error_streak", 0)
+            if isinstance(streak, int) and streak >= threshold:
+                await self.alerts.adapter_errors(venue.value, streak)
 
     async def _process_intent(
         self,
@@ -213,12 +374,12 @@ class AutonomousWorker:
         portfolio: SimplePortfolio,
         stats: StrategyStats,
     ) -> str:
-        assert self.adapter is not None
         await self.ledger.save_order_intent(intent)
 
+        adapter = self._adapter_for(intent)
         quote_fee = None
         with suppress(Exception):
-            q = await self.adapter.get_quote(intent.symbol)
+            q = await adapter.get_quote(intent.symbol)
             quote_fee = q.fee_bps
 
         verdict = self.risk.evaluate(
@@ -238,6 +399,7 @@ class AutonomousWorker:
             )
             self.state.kill_switch_active = True
             self.state.kill_switch_reason = "; ".join(verdict.reasons)
+            await self.alerts.circuit_breaker("; ".join(verdict.reasons))
 
         if not verdict.approved:
             rejected = intent.transition(
@@ -262,7 +424,7 @@ class AutonomousWorker:
         )
         await self.ledger.save_order_intent(sized)
 
-        pre = await self.adapter.preflight_order(sized)
+        pre = await adapter.preflight_order(sized)
         if not pre.ok:
             rejected = sized.transition(
                 OrderState.REJECTED,
@@ -275,7 +437,7 @@ class AutonomousWorker:
         await self.ledger.save_order_intent(preflighted)
 
         try:
-            result = await self.adapter.place_order(preflighted)
+            result = await adapter.place_order(preflighted)
         except AdapterError as exc:
             rejected = preflighted.transition(OrderState.REJECTED, reason=str(exc))
             await self.ledger.save_order_intent(rejected)
@@ -290,12 +452,11 @@ class AutonomousWorker:
             )
             await self.ledger.save_order_intent(submitted)
             await self.ledger.save_fill(result)
-            if isinstance(self.adapter, PaperAdapter):
-                for pos in await self.adapter.get_positions():
+            if isinstance(adapter, PaperAdapter):
+                for pos in await adapter.get_positions():
                     await self.ledger.upsert_position(pos)
             return "fill"
 
-        # Resting order
         submitted = result if result.state == OrderState.SUBMITTED else result.transition(
             OrderState.SUBMITTED
         )
@@ -308,8 +469,9 @@ class AutonomousWorker:
             self.settings.execution_mode,
             fallback_equity=fallback,
         )
-        if isinstance(self.adapter, PaperAdapter):
-            equity = self.adapter.equity()
+        paper = self.adapters_by_venue.get(Venue.PAPER)
+        if isinstance(paper, PaperAdapter) and self.settings.execution_mode == ExecutionMode.PAPER:
+            equity = paper.equity()
             peak = max(portfolio.peak_equity_usd, equity)
             return SimplePortfolio(
                 equity_usd=equity,
@@ -324,9 +486,10 @@ class AutonomousWorker:
 
     async def _snapshot_equity(self) -> None:
         portfolio = await self._portfolio_view()
+        paper = self.adapters_by_venue.get(Venue.PAPER)
         cash = (
-            self.adapter.cash
-            if isinstance(self.adapter, PaperAdapter)
+            paper.cash
+            if isinstance(paper, PaperAdapter)
             else portfolio.equity_usd
         )
         await self.ledger.record_equity_snapshot(
@@ -338,6 +501,7 @@ class AutonomousWorker:
         )
         self.state.equity_usd = portfolio.equity_usd
         self.state.cash_usd = cash
+        self.state.daily_pnl_usd = portfolio.daily_pnl_usd
 
 
 async def _serve_api(worker: AutonomousWorker) -> None:

@@ -348,8 +348,11 @@ class Ledger:
                 PositionRow.venue == position.venue.value,
                 PositionRow.symbol == position.symbol,
                 PositionRow.mode == position.mode.value,
-                PositionRow.outcome == outcome,
             )
+            if outcome is None:
+                stmt = stmt.where(PositionRow.outcome.is_(None))
+            else:
+                stmt = stmt.where(PositionRow.outcome == outcome)
             existing = (await session.execute(stmt)).scalar_one_or_none()
             if existing is None:
                 session.add(
@@ -375,7 +378,21 @@ class Ledger:
                 existing.unrealized_pnl = position.unrealized_pnl
                 existing.updated_at = position.updated_at
                 existing.metadata_json = _json_dumps(position.metadata)
-            await session.commit()
+            try:
+                await session.commit()
+            except Exception:
+                # Concurrent insert race: reload and update.
+                await session.rollback()
+                existing = (await session.execute(stmt)).scalar_one_or_none()
+                if existing is None:
+                    raise
+                existing.quantity = position.quantity
+                existing.avg_cost = position.avg_cost
+                existing.market_value = position.market_value
+                existing.unrealized_pnl = position.unrealized_pnl
+                existing.updated_at = position.updated_at
+                existing.metadata_json = _json_dumps(position.metadata)
+                await session.commit()
 
     async def record_equity_snapshot(
         self,
@@ -574,6 +591,63 @@ class Ledger:
             stmt = select(OrderIntentRow).order_by(OrderIntentRow.created_at.desc()).limit(limit)
             rows = (await session.execute(stmt)).scalars().all()
             return [_row_to_intent(r) for r in rows]
+
+    async def list_positions(self, mode: ExecutionMode | None = None) -> list[Position]:
+        async with self._session_factory() as session:
+            stmt = select(PositionRow).where(PositionRow.quantity != 0)
+            if mode is not None:
+                stmt = stmt.where(PositionRow.mode == mode.value)
+            rows = (await session.execute(stmt)).scalars().all()
+            return [_row_to_position(r) for r in rows]
+
+    async def graduation_progress(
+        self,
+        strategy_ids: list[str],
+        *,
+        min_trades: int,
+        min_expectancy_usd: Decimal,
+        max_drawdown_pct: Decimal,
+    ) -> list[dict[str, Any]]:
+        progress: list[dict[str, Any]] = []
+        for strategy_id in strategy_ids:
+            stats = await self.get_strategy_stats(strategy_id)
+            ready = (
+                stats.trade_count >= min_trades
+                and stats.net_expectancy_usd >= min_expectancy_usd
+                and stats.max_drawdown_pct <= max_drawdown_pct
+            )
+            progress.append(
+                {
+                    "strategy_id": strategy_id,
+                    "trade_count": stats.trade_count,
+                    "min_trades": min_trades,
+                    "net_expectancy_usd": str(stats.net_expectancy_usd),
+                    "min_expectancy_usd": str(min_expectancy_usd),
+                    "max_drawdown_pct": str(stats.max_drawdown_pct),
+                    "max_drawdown_limit_pct": str(max_drawdown_pct),
+                    "ready": ready,
+                }
+            )
+        return progress
+
+
+def _row_to_position(row: PositionRow) -> Position:
+    from trading_core.models import BinaryOutcome
+
+    return Position(
+        venue=Venue(row.venue),
+        symbol=row.symbol,
+        asset_class=AssetClass(row.asset_class),
+        quantity=Decimal(row.quantity),
+        avg_cost=Decimal(row.avg_cost),
+        market_value=Decimal(row.market_value) if row.market_value is not None else None,
+        unrealized_pnl=Decimal(row.unrealized_pnl) if row.unrealized_pnl is not None else None,
+        outcome=BinaryOutcome(row.outcome) if row.outcome else None,
+        expiry=row.expiry,
+        mode=ExecutionMode(row.mode),
+        updated_at=row.updated_at,
+        metadata=_json_loads(row.metadata_json),
+    )
 
 
 def _row_to_intent(row: OrderIntentRow) -> OrderIntent:

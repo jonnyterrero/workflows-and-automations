@@ -1,4 +1,4 @@
-# Trading Core — Autonomous Multi-Venue Platform (Phase 1)
+# Trading Core — Autonomous Multi-Venue Platform (Phase 1–2)
 
 Shared domain models, risk/circuit-breaker engine, and SQLAlchemy ledger used by
 `trading/adapters/` and `trading/worker/`. Existing projects
@@ -88,17 +88,14 @@ export STAGE0_SYMBOL=<demo-market-ticker>
 
 ## Railway deployment
 
-1. New Railway service from this repo (do **not** change Render `render.yaml`).
-2. Dockerfile: `trading/worker/Dockerfile` with **repo-root** build context.
-3. Optional: copy `trading/worker/railway.toml` settings into the Railway service.
-4. Set env vars from `trading/worker/.env.example`. Prefer Railway Postgres via `DATABASE_URL`
-   (async drivers `postgresql+asyncpg://` are normalized automatically).
-5. Health check path: `/health`.
+See [`trading/DEPLOY.md`](../DEPLOY.md) for the full Phase 2 Railway checklist
+(Postgres URL normalization, `ADMIN_API_TOKEN`, `ALERT_WEBHOOK_URL`, strategies).
 
 ```bash
 # local image build from repo root
 docker build -f trading/worker/Dockerfile -t trading-worker .
-docker run --rm -p 8080:8080 -e EXECUTION_MODE=paper trading-worker
+docker run --rm -p 8080:8080 -e EXECUTION_MODE=paper \
+  -e ENABLED_STRATEGIES=stage0_kalshi,stage0_okx_crypto trading-worker
 ```
 
 ## Tests
@@ -108,13 +105,15 @@ From `trading/worker` (or each package):
 ```bash
 pip install -e ../core -e ../adapters -e ".[dev]"
 pytest ../core/tests ../adapters/tests tests -q
+ruff check ../core ../adapters .
 ```
 
 ## Layout
 
 ```
 trading/core/          # models, risk, ledger  (this package)
-trading/adapters/      # Paper, Kalshi, stubs
-trading/worker/        # async runner + FastAPI /health|/status
+trading/adapters/      # Paper, Kalshi, OKX US, stubs
+trading/worker/        # multi-strategy runner + dashboard API
+trading/DEPLOY.md      # Railway setup
 config/public-sleeve-policy.yaml   # protected symbols + crypto fee floor source
 ```

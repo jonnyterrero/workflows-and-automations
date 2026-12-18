@@ -29,7 +29,8 @@ authenticated Stage 0 tick at `/api/cron/tick`.
 ### 2. Vercel project
 
 1. Import this GitHub repo into Vercel (root directory = repo root).
-2. Vercel installs [`requirements.txt`](../requirements.txt) and loads `api/index.py`.
+2. Vercel installs PyPI deps from [`requirements.txt`](../requirements.txt) and loads
+   `api/index.py` (local `trading_*` packages are imported via `sys.path`, not path installs).
 3. [`vercel.json`](../vercel.json) registers a Hobby-safe cron:
 
 ```json

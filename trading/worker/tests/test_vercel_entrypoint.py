@@ -158,6 +158,18 @@ def test_neon_database_url_normalization() -> None:
     assert "neon.tech" in out
 
 
+def test_api_index_sys_path_includes_trading_packages() -> None:
+    """Vercel loads local packages via sys.path, not path installs."""
+    for mod in list(sys.modules):
+        if mod == "api" or mod.startswith("api."):
+            del sys.modules[mod]
+    import api.index as vercel_api
+
+    root = Path(vercel_api.__file__).resolve().parent.parent
+    for rel in ("trading/core", "trading/adapters", "trading/worker"):
+        assert str(root / rel) in sys.path
+
+
 def test_vercel_tmp_journal_fallback(monkeypatch, tmp_path) -> None:
     monkeypatch.setenv("VERCEL", "1")
     monkeypatch.delenv("TRADING_JOURNAL_PATH", raising=False)

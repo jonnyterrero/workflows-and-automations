@@ -1,5 +1,6 @@
-# Vercel Python runtime — Stage 0 trading worker (api/index.py)
-# Installs local packages so trading_core / trading_adapters / trading_worker import cleanly.
+# Vercel Python runtime — pure PyPI deps for api/index.py + trading packages.
+# Local packages (trading_core / trading_adapters / trading_worker) are loaded
+# via sys.path in api/index.py so `uv lock` never builds local path projects.
 fastapi>=0.115.0
 uvicorn[standard]>=0.30.0
 httpx>=0.27.0
@@ -12,6 +13,3 @@ aiosqlite>=0.20.0
 asyncpg>=0.30.0
 greenlet>=3.1.1
 pyyaml>=6.0.0
-./trading/core
-./trading/adapters
-./trading/worker

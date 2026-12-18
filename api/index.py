@@ -3,18 +3,29 @@
 Exports a FastAPI ``app`` that reuses the worker dashboard / read APIs and adds
 authenticated ``GET|POST /api/cron/tick`` for Hobby cron + GitHub Actions.
 
-Packages ``trading_core``, ``trading_adapters``, and ``trading_worker`` are
-installed from the repo via root ``requirements.txt``.
+PyPI deps come from root ``requirements.txt``. Local packages are imported via
+``sys.path`` (no local-path packaging in the Vercel lockfile).
 """
 
 from __future__ import annotations
 
 import os
 import secrets
+import sys
 import time
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import Any
+
+# Make trading_core / trading_adapters / trading_worker importable without
+# installing local path projects (Vercel `uv lock` only resolves PyPI deps).
+_REPO_ROOT = Path(__file__).resolve().parent.parent
+for _rel in ("trading/core", "trading/adapters", "trading/worker"):
+    _pkg_root = _REPO_ROOT / _rel
+    _pkg_root_str = str(_pkg_root)
+    if _pkg_root.is_dir() and _pkg_root_str not in sys.path:
+        sys.path.insert(0, _pkg_root_str)
 
 # Vercel read-only FS: default journal to /tmp before settings/journal resolve.
 if os.getenv("VERCEL") in ("1", "true", "TRUE", "yes", "YES"):
@@ -23,8 +34,6 @@ if os.getenv("VERCEL") in ("1", "true", "TRUE", "yes", "YES"):
     os.environ.setdefault("SQLALCHEMY_NULL_POOL", "1")
     os.environ.setdefault("EXECUTION_MODE", "paper")
     os.environ.setdefault("CLOUD_MODE", "true")
-
-from contextlib import suppress
 
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse

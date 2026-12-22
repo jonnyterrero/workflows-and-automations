@@ -3,7 +3,8 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>Polybot Command Center — Paper</title>
+  <title>Polybot Command Center - Paper</title>
+  <link rel="icon" href="/favicon.ico" type="image/svg+xml" />
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=DM+Sans:ital,opsz,wght@0,9..40,400;0,9..40,500;0,9..40,600;0,9..40,700;1,9..40,400&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet" />
@@ -132,6 +133,7 @@
     .span-6 { grid-column: span 6; }
     .span-8 { grid-column: span 8; }
     .span-12 { grid-column: span 12; }
+    .kpi { grid-column: span 3; }
     .label {
       color: var(--muted);
       font-size: 0.7rem;
@@ -199,36 +201,72 @@
       padding: 0.4rem 0.55rem;
       min-width: 140px;
     }
-    table { width: 100%; border-collapse: collapse; font-size: 0.82rem; }
-    th, td {
+    .table-wrap { margin-top: 0.5rem; min-width: 0; }
+    table.data {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 0.8rem;
+      table-layout: fixed;
+    }
+    table.data th, table.data td {
       text-align: left;
-      padding: 0.45rem 0.3rem;
+      padding: 0.4rem 0.35rem;
       border-bottom: 1px solid var(--line);
       vertical-align: top;
+      overflow-wrap: anywhere;
+      word-break: break-word;
     }
-    th {
+    table.data th {
       color: var(--muted);
-      font-size: 0.68rem;
+      font-size: 0.65rem;
       text-transform: uppercase;
       letter-spacing: 0.06em;
       font-weight: 600;
     }
+    .title-primary { font-weight: 500; line-height: 1.35; }
+    .title-slug {
+      color: var(--muted);
+      font-size: 0.7rem;
+      font-family: var(--mono);
+      margin-top: 0.15rem;
+      overflow-wrap: anywhere;
+    }
     .thesis { color: var(--muted); font-size: 0.75rem; margin-top: 0.15rem; }
     .mono { font-family: var(--mono); }
-    .chart {
-      height: 120px;
-      display: flex;
-      align-items: flex-end;
-      gap: 3px;
-      margin-top: 0.75rem;
+    .card-list { display: none; flex-direction: column; gap: 0.55rem; margin-top: 0.5rem; }
+    .row-card {
+      border: 1px solid var(--line);
+      border-radius: 12px;
+      background: var(--bg);
+      padding: 0.65rem 0.75rem;
     }
-    .chart .bar {
-      flex: 1;
-      min-width: 2px;
-      border-radius: 3px 3px 0 0;
-      background: linear-gradient(180deg, var(--accent), color-mix(in srgb, var(--accent) 30%, transparent));
-      opacity: 0.85;
-      transition: height 0.35s ease;
+    .row-card .card-title {
+      font-weight: 600;
+      font-size: 0.88rem;
+      margin-bottom: 0.35rem;
+      line-height: 1.35;
+    }
+    .kv {
+      display: grid;
+      grid-template-columns: minmax(72px, 34%) 1fr;
+      gap: 0.2rem 0.55rem;
+      font-size: 0.78rem;
+    }
+    .kv dt { color: var(--muted); text-transform: uppercase; letter-spacing: 0.04em; font-size: 0.65rem; }
+    .kv dd { margin: 0; font-family: var(--mono); overflow-wrap: anywhere; }
+    .chart-wrap {
+      position: relative;
+      height: 140px;
+      margin-top: 0.55rem;
+    }
+    .chart-wrap svg { width: 100%; height: 100%; display: block; }
+    .chart-axis {
+      display: flex;
+      justify-content: space-between;
+      color: var(--muted);
+      font-size: 0.68rem;
+      font-family: var(--mono);
+      margin-top: 0.25rem;
     }
     .feed-grid {
       display: grid;
@@ -268,7 +306,7 @@
       to { opacity: 1; transform: none; }
     }
     @media (max-width: 960px) {
-      .span-2, .span-3, .span-4 { grid-column: span 6; }
+      .span-2, .span-3, .span-4, .kpi { grid-column: span 6; }
       .span-6, .span-8 { grid-column: span 12; }
     }
     @media (max-width: 720px) {
@@ -283,8 +321,11 @@
       }
       .nav-list { flex-direction: row; flex-wrap: wrap; gap: 0.35rem; }
       .disclaimer-pill { margin-top: 0.5rem; }
+      .kpi { grid-column: span 6; }
       .span-2, .span-3, .span-4, .span-6 { grid-column: span 12; }
-      .value { font-size: 1.3rem; }
+      .value { font-size: 1.2rem; }
+      table.data { display: none; }
+      .card-list { display: flex; }
     }
   </style>
 </head>
@@ -302,7 +343,7 @@
         <a href="#orders">Orders</a>
       </div>
       <div class="disclaimer-pill">
-        PAPER MODE / analysis only — not financial advice. Live trading stays locked.
+        PAPER MODE / analysis only: not financial advice. Live trading stays locked.
       </div>
     </nav>
     <div class="content">
@@ -319,39 +360,39 @@
       </header>
 
       <div class="bento">
-        <section class="tile span-3" id="kpi-equity">
+        <section class="tile kpi" id="kpi-equity">
           <div class="label">Equity</div>
-          <div class="value" id="v-equity">—</div>
+          <div class="value" id="v-equity">-</div>
           <div class="hint" id="v-equity-hint">ledger</div>
         </section>
-        <section class="tile span-3">
+        <section class="tile kpi">
           <div class="label">Cash</div>
-          <div class="value" id="v-cash">—</div>
+          <div class="value" id="v-cash">-</div>
         </section>
-        <section class="tile span-3 accent-blue">
+        <section class="tile kpi accent-blue">
           <div class="label">Realized PnL</div>
-          <div class="value" id="v-realized">—</div>
+          <div class="value" id="v-realized">-</div>
         </section>
-        <section class="tile span-3 accent-sand">
+        <section class="tile kpi accent-sand">
           <div class="label">Unrealized PnL</div>
-          <div class="value" id="v-unrealized">—</div>
+          <div class="value" id="v-unrealized">-</div>
         </section>
 
-        <section class="tile span-3">
+        <section class="tile kpi">
           <div class="label">Drawdown vs Limit</div>
-          <div class="value sm" id="v-dd">—</div>
+          <div class="value sm" id="v-dd">-</div>
           <div class="progress"><i id="dd-bar" style="width:0%"></i></div>
         </section>
-        <section class="tile span-3">
+        <section class="tile kpi">
           <div class="label">Loops</div>
-          <div class="value" id="v-loops">—</div>
+          <div class="value" id="v-loops">-</div>
         </section>
-        <section class="tile span-3">
+        <section class="tile kpi">
           <div class="label">Mode</div>
           <div class="value sm" id="v-mode">paper</div>
           <div class="hint">execution</div>
         </section>
-        <section class="tile span-3">
+        <section class="tile kpi">
           <div class="label">Kill Switch</div>
           <div class="value sm" id="v-ks">ok</div>
         </section>
@@ -361,7 +402,8 @@
             <div class="label">Equity Curve</div>
             <div class="hint" id="equity-meta">no history yet</div>
           </div>
-          <div class="chart" id="equity-chart" aria-hidden="true"></div>
+          <div class="chart-wrap" id="equity-chart" aria-hidden="true"></div>
+          <div class="chart-axis" id="equity-axis"></div>
         </section>
         <section class="tile span-4" id="feeds-tile">
           <div class="label">Feed Health</div>
@@ -407,38 +449,52 @@
             <div class="label">Trade Helper Setups</div>
             <button type="button" id="refresh-setups">Refresh</button>
           </div>
-          <div id="helper-meta" class="hint">Loading…</div>
-          <div style="overflow-x:auto;margin-top:0.5rem">
-            <table>
+          <div id="helper-meta" class="hint">Loading...</div>
+          <div class="table-wrap">
+            <table class="data">
               <thead>
                 <tr>
-                  <th>Venue</th><th>Symbol</th><th>Dir</th><th>Entry</th>
-                  <th>Exit</th><th>Stop</th><th>Size</th><th>R:R</th><th>Conf</th>
+                  <th style="width:12%">Venue</th>
+                  <th style="width:28%">Market</th>
+                  <th style="width:8%">Dir</th>
+                  <th style="width:10%">Entry</th>
+                  <th style="width:10%">Exit</th>
+                  <th style="width:10%">Stop</th>
+                  <th style="width:12%">Size</th>
+                  <th style="width:10%">R:R</th>
                 </tr>
               </thead>
               <tbody id="helper-rows"></tbody>
             </table>
+            <div class="card-list" id="helper-cards"></div>
           </div>
         </section>
 
         <section class="tile span-6" id="intel">
           <div class="label">Live Prediction Intel</div>
-          <div id="intel-meta" class="hint" style="margin-top:0.45rem">Loading…</div>
-          <div style="overflow-x:auto;margin-top:0.5rem">
-            <table>
+          <div id="intel-meta" class="hint" style="margin-top:0.45rem">Loading...</div>
+          <div class="table-wrap">
+            <table class="data">
               <thead>
-                <tr><th>Venue</th><th>Market</th><th>Yes</th><th>Δ</th><th>Cat</th></tr>
+                <tr>
+                  <th style="width:14%">Venue</th>
+                  <th style="width:46%">Market</th>
+                  <th style="width:14%">Yes</th>
+                  <th style="width:14%">Delta</th>
+                  <th style="width:12%">Cat</th>
+                </tr>
               </thead>
               <tbody id="intel-rows"></tbody>
             </table>
+            <div class="card-list" id="intel-cards"></div>
           </div>
         </section>
 
         <section class="tile span-12" id="readiness">
           <div class="label">Graduation Readiness</div>
-          <div id="readiness-meta" class="hint" style="margin-top:0.45rem">Loading…</div>
-          <div style="overflow-x:auto;margin-top:0.5rem">
-            <table>
+          <div id="readiness-meta" class="hint" style="margin-top:0.45rem">Loading...</div>
+          <div class="table-wrap">
+            <table class="data">
               <thead>
                 <tr>
                   <th>Strategy</th><th>Ticks</th><th>Fills</th><th>Expectancy</th>
@@ -447,30 +503,47 @@
               </thead>
               <tbody id="readiness-rows"></tbody>
             </table>
+            <div class="card-list" id="readiness-cards"></div>
           </div>
         </section>
 
         <section class="tile span-6" id="positions">
           <div class="label">Open Positions</div>
-          <div style="overflow-x:auto;margin-top:0.5rem">
-            <table>
+          <div class="table-wrap">
+            <table class="data">
               <thead>
-                <tr><th>Venue</th><th>Symbol</th><th>Out</th><th>Qty</th><th>Avg</th><th>MV</th></tr>
+                <tr>
+                  <th style="width:14%">Venue</th>
+                  <th style="width:34%">Market</th>
+                  <th style="width:10%">Out</th>
+                  <th style="width:14%">Qty</th>
+                  <th style="width:14%">Avg</th>
+                  <th style="width:14%">MV</th>
+                </tr>
               </thead>
               <tbody id="positions-rows"></tbody>
             </table>
+            <div class="card-list" id="positions-cards"></div>
           </div>
         </section>
 
         <section class="tile span-6" id="orders">
           <div class="label">Recent Orders / Fills</div>
-          <div style="overflow-x:auto;margin-top:0.5rem">
-            <table>
+          <div class="table-wrap">
+            <table class="data">
               <thead>
-                <tr><th>Strategy</th><th>Symbol</th><th>Side</th><th>Qty</th><th>State</th><th>Rationale</th></tr>
+                <tr>
+                  <th style="width:18%">Strategy</th>
+                  <th style="width:28%">Market</th>
+                  <th style="width:10%">Side</th>
+                  <th style="width:12%">Qty</th>
+                  <th style="width:12%">State</th>
+                  <th style="width:20%">Rationale</th>
+                </tr>
               </thead>
               <tbody id="intents-rows"></tbody>
             </table>
+            <div class="card-list" id="intents-cards"></div>
           </div>
         </section>
       </div>
@@ -485,15 +558,16 @@
         <a href="/positions">/positions</a> ·
         <a href="/intents">/intents</a> ·
         <a href="/admin/commander">/admin/commander</a>
-        <div>Paper mode analysis — not financial advice.</div>
+        <div>Paper mode analysis: not financial advice.</div>
       </div>
     </div>
   </div>
   <script>
     const TOKEN_KEY = "polybot_admin_token";
+    const TZ = "America/New_York";
 
     function money(v) {
-      if (v === undefined || v === null || v === "") return "—";
+      if (v === undefined || v === null || v === "") return "-";
       const n = Number(v);
       if (Number.isFinite(n)) {
         const sign = n < 0 ? "-" : "";
@@ -501,10 +575,81 @@
       }
       return "$" + v;
     }
+    function price(v) {
+      if (v === undefined || v === null || v === "") return "-";
+      const n = Number(v);
+      if (!Number.isFinite(n)) return String(v);
+      const abs = Math.abs(n);
+      if (abs >= 1) return n.toFixed(2);
+      if (abs >= 0.01) return n.toFixed(4).replace(/0+$/, "").replace(/\.$/, "");
+      return n.toFixed(4);
+    }
+    function qty(v) {
+      if (v === undefined || v === null || v === "") return "-";
+      const n = Number(v);
+      if (!Number.isFinite(n)) return String(v);
+      if (Number.isInteger(n) || Math.abs(n - Math.round(n)) < 1e-9) return String(Math.round(n));
+      return n.toFixed(4).replace(/0+$/, "").replace(/\.$/, "");
+    }
+    function ratio(v) {
+      if (v === undefined || v === null || v === "") return "-";
+      const n = Number(v);
+      if (!Number.isFinite(n)) return String(v);
+      return n.toFixed(2);
+    }
     function esc(s) {
       return String(s ?? "").replace(/[&<>"']/g, c => ({
         "&":"&amp;","<":"&lt;",">":"&gt;","\"":"&quot;","'":"&#39;"
       }[c]));
+    }
+    function humanTitle(raw, fallback) {
+      const s = (raw || "").toString().trim();
+      if (s) return s;
+      const slug = (fallback || "").toString();
+      if (!slug) return "-";
+      return slug.replace(/[-_]+/g, " ").replace(/\b\w/g, c => c.toUpperCase()).slice(0, 72);
+    }
+    function marketCell(title, slug) {
+      const t = humanTitle(title, slug);
+      const s = (slug || "").toString();
+      const showSlug = s && t.toLowerCase().replace(/\s+/g, "-") !== s.toLowerCase();
+      return `<div class="title-primary">${esc(t.slice(0, 72))}</div>` +
+        (showSlug ? `<div class="title-slug">${esc(s.slice(0, 64))}</div>` : "");
+    }
+    function formatEt(iso) {
+      if (!iso) return "-";
+      const d = new Date(iso);
+      if (Number.isNaN(d.getTime())) return String(iso);
+      try {
+        return new Intl.DateTimeFormat("en-US", {
+          timeZone: TZ,
+          month: "short",
+          day: "numeric",
+          hour: "numeric",
+          minute: "2-digit",
+          hour12: true,
+          timeZoneName: "short",
+        }).format(d);
+      } catch (_) {
+        return d.toISOString();
+      }
+    }
+    function formatEtShort(iso) {
+      if (!iso) return "";
+      const d = new Date(iso);
+      if (Number.isNaN(d.getTime())) return "";
+      try {
+        return new Intl.DateTimeFormat("en-US", {
+          timeZone: TZ,
+          month: "short",
+          day: "numeric",
+          hour: "numeric",
+          minute: "2-digit",
+          hour12: true,
+        }).format(d);
+      } catch (_) {
+        return "";
+      }
     }
     function authHeaders() {
       const t = (localStorage.getItem(TOKEN_KEY) || document.getElementById("admin-token").value || "").trim();
@@ -515,12 +660,17 @@
       el.className = "hint " + (cls || "");
       el.textContent = msg || "";
     }
+    function kvCard(title, pairs) {
+      const rows = pairs.map(([k, v]) => `<dt>${esc(k)}</dt><dd>${v}</dd>`).join("");
+      return `<div class="row-card"><div class="card-title">${title}</div><dl class="kv">${rows}</dl></div>`;
+    }
 
     async function loadHelper(refresh) {
       const url = refresh ? "/trade-helper?refresh=true" : "/trade-helper";
       const helper = await fetch(url).then(r => r.json());
       const meta = document.getElementById("helper-meta");
       const rows = document.getElementById("helper-rows");
+      const cards = document.getElementById("helper-cards");
       const setups = helper.setups || [];
       meta.innerHTML = `
         <span class="${helper.enabled ? "ok" : "warn"}">${helper.enabled ? "LIVE_FEEDS on" : "feeds off"}</span>
@@ -528,38 +678,87 @@
         ${helper.refreshed ? " · refreshed" : ""}
         ${helper.cooldown_remaining_seconds ? ` · cooldown ${helper.cooldown_remaining_seconds}s` : ""}
       `;
-      rows.innerHTML = setups.length ? setups.map(s => `
-        <tr>
+      if (!setups.length) {
+        rows.innerHTML = `<tr><td colspan="8" class="hint">No setups yet</td></tr>`;
+        cards.innerHTML = `<div class="hint">No setups yet</div>`;
+        return helper;
+      }
+      rows.innerHTML = setups.map(s => {
+        const title = s.thesis || s.question || s.title || "";
+        return `<tr>
           <td>${esc(s.venue)}</td>
-          <td>${esc(s.symbol)}<div class="thesis">${esc((s.thesis || "").slice(0, 90))}</div></td>
+          <td>${marketCell(title, s.symbol)}</td>
           <td>${esc(s.direction)}</td>
-          <td class="mono">${esc(s.entry)}</td>
-          <td class="mono">${esc(s.target_exit)}</td>
-          <td class="mono">${esc(s.stop_loss)}</td>
+          <td class="mono">${esc(price(s.entry))}</td>
+          <td class="mono">${esc(price(s.target_exit))}</td>
+          <td class="mono">${esc(price(s.stop_loss))}</td>
           <td class="mono">${money(s.position_size_usd)}</td>
-          <td>${esc(s.risk_reward_ratio)}</td>
-          <td>${esc(s.confidence)}</td>
-        </tr>`).join("") : `<tr><td colspan="9" class="hint">No setups yet</td></tr>`;
+          <td>${esc(ratio(s.risk_reward_ratio))}</td>
+        </tr>`;
+      }).join("");
+      cards.innerHTML = setups.map(s => {
+        const title = humanTitle(s.thesis || s.question || s.title, s.symbol);
+        return kvCard(esc(title.slice(0, 80)), [
+          ["Venue", esc(s.venue)],
+          ["Dir", esc(s.direction)],
+          ["Entry", esc(price(s.entry))],
+          ["Exit", esc(price(s.target_exit))],
+          ["Stop", esc(price(s.stop_loss))],
+          ["Size", money(s.position_size_usd)],
+          ["R:R", esc(ratio(s.risk_reward_ratio))],
+          ["Slug", esc((s.symbol || "-").toString().slice(0, 64))],
+        ]);
+      }).join("");
       return helper;
     }
 
     function renderEquity(points) {
       const chart = document.getElementById("equity-chart");
+      const axis = document.getElementById("equity-axis");
       const meta = document.getElementById("equity-meta");
       if (!points || !points.length) {
         chart.innerHTML = "";
+        axis.innerHTML = "";
         meta.textContent = "no history yet";
         return;
       }
       const vals = points.map(p => Number(p.equity_usd));
-      const min = Math.min(...vals);
-      const max = Math.max(...vals);
+      let min = Math.min(...vals);
+      let max = Math.max(...vals);
+      const pad = Math.max((max - min) * 0.12, Math.abs(max) * 0.002, 0.25);
+      if (max === min) {
+        min -= pad;
+        max += pad;
+      } else {
+        min -= pad;
+        max += pad;
+      }
       const span = Math.max(max - min, 1e-9);
-      chart.innerHTML = vals.map(v => {
-        const h = 12 + ((v - min) / span) * 88;
-        return `<div class="bar" style="height:${h.toFixed(1)}%"></div>`;
-      }).join("");
-      meta.textContent = points.length + " points · last " + money(vals[vals.length - 1]);
+      const w = 100;
+      const h = 100;
+      const coords = vals.map((v, i) => {
+        const x = vals.length === 1 ? w / 2 : (i / (vals.length - 1)) * w;
+        const y = h - ((v - min) / span) * h;
+        return [x, y];
+      });
+      const line = coords.map((c, i) => (i ? "L" : "M") + c[0].toFixed(2) + " " + c[1].toFixed(2)).join(" ");
+      const area = line + ` L ${coords[coords.length - 1][0].toFixed(2)} ${h} L ${coords[0][0].toFixed(2)} ${h} Z`;
+      chart.innerHTML = `
+        <svg viewBox="0 0 ${w} ${h}" preserveAspectRatio="none" role="img">
+          <defs>
+            <linearGradient id="eqFill" x1="0" y1="0" x2="0" y2="1">
+              <stop offset="0%" stop-color="#7aa2ff" stop-opacity="0.35"/>
+              <stop offset="100%" stop-color="#7aa2ff" stop-opacity="0.02"/>
+            </linearGradient>
+          </defs>
+          <path d="${area}" fill="url(#eqFill)"></path>
+          <path d="${line}" fill="none" stroke="#7aa2ff" stroke-width="1.6" vector-effect="non-scaling-stroke"></path>
+        </svg>`;
+      const firstT = formatEtShort(points[0].captured_at || points[0].as_of || points[0].ts);
+      const lastT = formatEtShort(points[points.length - 1].captured_at || points[points.length - 1].as_of || points[points.length - 1].ts);
+      axis.innerHTML = `<span>${esc(firstT || "start")}</span><span>${esc(lastT || "now")} ET</span>`;
+      meta.textContent = points.length + " points · last " + money(vals[vals.length - 1]) +
+        " · y " + money(min) + " to " + money(max);
     }
 
     function renderFeeds(health) {
@@ -572,9 +771,29 @@
       }
       el.innerHTML = entries.map(([name, h]) => {
         const ok = h && h.ok;
-        const detail = (h && (h.detail || h.last_error)) || "—";
+        const detail = (h && (h.detail || h.last_error)) || "-";
         return `<div class="feed-chip"><div class="${ok ? "ok" : "warn"}">${esc(name)} · ${ok ? "ok" : "wait"}</div><div class="hint">${esc(String(detail).slice(0, 48))}</div></div>`;
       }).join("");
+    }
+
+    function equitySourceHint(status) {
+      if (status.ledger_source_label) {
+        const agent = status.agent_state_loaded_from;
+        let line = status.ledger_source_label;
+        if (agent && agent !== "defaults") {
+          line += " · agent: " + agent;
+          if (status.agent_state_stale && !status.ledger_fresh) line += " (stale)";
+        } else if (agent === "defaults") {
+          line += " · agent: defaults";
+        }
+        return line;
+      }
+      const src = status.runtime_state_source || "defaults";
+      const fresh = ["worker_state", "equity_snapshot", "positions", "seed"].includes(src);
+      let line = "source: " + src;
+      if (status.agent_state_loaded_from) line += " · agent: " + status.agent_state_loaded_from;
+      if (status.agent_state_stale && !fresh) line += " (stale)";
+      return line;
     }
 
     async function load() {
@@ -596,10 +815,7 @@
       ksBadge.className = "badge " + (ks.active ? "bad" : "ok");
 
       document.getElementById("v-equity").textContent = money(status.equity_usd);
-      document.getElementById("v-equity-hint").textContent =
-        "source: " + (status.runtime_state_source || "—") +
-        " · agent: " + (status.agent_state_loaded_from || "—") +
-        (status.agent_state_stale ? " (stale)" : "");
+      document.getElementById("v-equity-hint").textContent = equitySourceHint(status);
       document.getElementById("v-cash").textContent = money(status.cash_usd);
       document.getElementById("v-realized").textContent = money(status.realized_pnl_usd);
       document.getElementById("v-unrealized").textContent = money(status.unrealized_pnl_usd);
@@ -607,7 +823,7 @@
       const ddLim = Number(status.drawdown_limit_pct || 15);
       document.getElementById("v-dd").textContent = dd.toFixed(2) + "% / " + ddLim + "%";
       document.getElementById("dd-bar").style.width = Math.min(100, (dd / Math.max(ddLim, 0.01)) * 100) + "%";
-      document.getElementById("v-loops").textContent = String(status.loops_completed ?? "—");
+      document.getElementById("v-loops").textContent = String(status.loops_completed ?? "-");
       document.getElementById("v-mode").textContent = status.mode || "paper";
       const ksEl = document.getElementById("v-ks");
       ksEl.textContent = ks.active ? "TRIPPED" : "ok";
@@ -624,17 +840,38 @@
       intelMeta.innerHTML = `
         <span class="${intel.enabled ? "ok" : "warn"}">${intel.enabled ? "LIVE_FEEDS on" : "feeds off / paper"}</span>
         · snapshots: <strong>${snapCount}</strong>
-        ${intel.captured_at ? "· as_of " + esc(intel.captured_at) : ""}
+        ${intel.captured_at ? "· as of " + esc(formatEt(intel.captured_at)) : ""}
       `;
       const movers = ((intel.movers || []).length ? intel.movers : (intel.snapshots || [])).slice(0, 6);
-      document.getElementById("intel-rows").innerHTML = movers.length ? movers.map(m => `
-        <tr>
-          <td>${esc(m.venue)}</td>
-          <td>${esc((m.question || m.symbol_or_slug || m.slug || m.ticker || "—").toString().slice(0, 42))}</td>
-          <td class="mono">${esc(m.yes_price ?? "—")}</td>
-          <td class="${Number(m.delta_prob) > 0 ? "ok" : (Number(m.delta_prob) < 0 ? "bad" : "")}">${esc(m.delta_prob ?? "—")}</td>
-          <td>${esc(m.category || "—")}</td>
-        </tr>`).join("") : `<tr><td colspan="5" class="hint">No intel snapshots yet</td></tr>`;
+      const intelRows = document.getElementById("intel-rows");
+      const intelCards = document.getElementById("intel-cards");
+      if (!movers.length) {
+        intelRows.innerHTML = `<tr><td colspan="5" class="hint">No intel snapshots yet</td></tr>`;
+        intelCards.innerHTML = `<div class="hint">No intel snapshots yet</div>`;
+      } else {
+        intelRows.innerHTML = movers.map(m => {
+          const slug = m.symbol_or_slug || m.slug || m.ticker || "";
+          const title = m.question || m.title || "";
+          return `<tr>
+            <td>${esc(m.venue)}</td>
+            <td>${marketCell(title, slug)}</td>
+            <td class="mono">${esc(price(m.yes_price))}</td>
+            <td class="${Number(m.delta_prob) > 0 ? "ok" : (Number(m.delta_prob) < 0 ? "bad" : "")}">${esc(price(m.delta_prob))}</td>
+            <td>${esc(m.category || "-")}</td>
+          </tr>`;
+        }).join("");
+        intelCards.innerHTML = movers.map(m => {
+          const slug = m.symbol_or_slug || m.slug || m.ticker || "";
+          const title = humanTitle(m.question || m.title, slug);
+          return kvCard(esc(title.slice(0, 80)), [
+            ["Venue", esc(m.venue)],
+            ["Yes", esc(price(m.yes_price))],
+            ["Delta", esc(price(m.delta_prob))],
+            ["Cat", esc(m.category || "-")],
+            ["Slug", esc(String(slug).slice(0, 64) || "-")],
+          ]);
+        }).join("");
+      }
 
       document.getElementById("readiness-meta").innerHTML = `
         Platform ready:
@@ -645,45 +882,99 @@
       const gates = readiness.gates || {};
       const minTicks = Number(gates.min_ticks || 50);
       const minFills = Number(gates.min_fills || 10);
-      document.getElementById("readiness-rows").innerHTML = (readiness.strategies || []).length
-        ? readiness.strategies.map(s => {
-            const ticks = Number(s.ticks_completed || 0);
-            const fills = Number(s.fills_total || 0);
-            const pct = Math.min(100, Math.round(((ticks / minTicks) * 50) + ((fills / minFills) * 50)));
-            return `<tr>
-              <td>${esc(s.strategy)}</td>
-              <td>${esc(s.ticks_completed)} / ${minTicks}</td>
-              <td>${esc(s.fills_total)} / ${minFills}</td>
-              <td class="mono">${esc(s.expectancy_usd)}</td>
-              <td>${esc(s.max_drawdown_pct)}</td>
-              <td class="${s.ready_for_live ? "ok" : "warn"}">${s.ready_for_live}</td>
-              <td><div class="progress"><i style="width:${pct}%"></i></div></td>
-              <td class="hint">${esc((s.blockers || []).join("; ") || "—")}</td>
-            </tr>`;
-          }).join("")
-        : `<tr><td colspan="8" class="hint">No strategy stats yet</td></tr>`;
+      const readinessRows = document.getElementById("readiness-rows");
+      const readinessCards = document.getElementById("readiness-cards");
+      if (!(readiness.strategies || []).length) {
+        readinessRows.innerHTML = `<tr><td colspan="8" class="hint">No strategy stats yet</td></tr>`;
+        readinessCards.innerHTML = `<div class="hint">No strategy stats yet</div>`;
+      } else {
+        readinessRows.innerHTML = readiness.strategies.map(s => {
+          const ticks = Number(s.ticks_completed || 0);
+          const fills = Number(s.fills_total || 0);
+          const pct = Math.min(100, Math.round(((ticks / minTicks) * 50) + ((fills / minFills) * 50)));
+          return `<tr>
+            <td>${esc(s.strategy)}</td>
+            <td>${esc(s.ticks_completed)} / ${minTicks}</td>
+            <td>${esc(s.fills_total)} / ${minFills}</td>
+            <td class="mono">${money(s.expectancy_usd)}</td>
+            <td>${esc(price(s.max_drawdown_pct))}</td>
+            <td class="${s.ready_for_live ? "ok" : "warn"}">${s.ready_for_live}</td>
+            <td><div class="progress"><i style="width:${pct}%"></i></div></td>
+            <td class="hint">${esc((s.blockers || []).join("; ") || "-")}</td>
+          </tr>`;
+        }).join("");
+        readinessCards.innerHTML = readiness.strategies.map(s => {
+          const ticks = Number(s.ticks_completed || 0);
+          const fills = Number(s.fills_total || 0);
+          const pct = Math.min(100, Math.round(((ticks / minTicks) * 50) + ((fills / minFills) * 50)));
+          return kvCard(esc(s.strategy), [
+            ["Ticks", `${esc(s.ticks_completed)} / ${minTicks}`],
+            ["Fills", `${esc(s.fills_total)} / ${minFills}`],
+            ["Expectancy", money(s.expectancy_usd)],
+            ["DD%", esc(price(s.max_drawdown_pct))],
+            ["Ready", String(s.ready_for_live)],
+            ["Progress", pct + "%"],
+            ["Blockers", esc((s.blockers || []).join("; ") || "-")],
+          ]);
+        }).join("");
+      }
 
       const pos = positions.positions || [];
-      document.getElementById("positions-rows").innerHTML = pos.length ? pos.map(p => `
-        <tr>
-          <td>${esc(p.venue)}</td>
-          <td>${esc(p.symbol)}</td>
-          <td>${esc(p.outcome || "—")}</td>
-          <td class="mono">${esc(p.quantity)}</td>
-          <td class="mono">${esc(p.avg_cost)}</td>
-          <td class="mono">${esc(p.market_value ?? "—")}</td>
-        </tr>`).join("") : `<tr><td colspan="6" class="hint">No open positions</td></tr>`;
+      const posRows = document.getElementById("positions-rows");
+      const posCards = document.getElementById("positions-cards");
+      if (!pos.length) {
+        posRows.innerHTML = `<tr><td colspan="6" class="hint">No open positions</td></tr>`;
+        posCards.innerHTML = `<div class="hint">No open positions</div>`;
+      } else {
+        posRows.innerHTML = pos.map(p => `
+          <tr>
+            <td>${esc(p.venue)}</td>
+            <td>${marketCell(p.question || p.title || p.thesis, p.symbol)}</td>
+            <td>${esc(p.outcome || "-")}</td>
+            <td class="mono">${esc(qty(p.quantity))}</td>
+            <td class="mono">${esc(price(p.avg_cost))}</td>
+            <td class="mono">${money(p.market_value)}</td>
+          </tr>`).join("");
+        posCards.innerHTML = pos.map(p => kvCard(
+          esc(humanTitle(p.question || p.title || p.thesis, p.symbol).slice(0, 80)),
+          [
+            ["Venue", esc(p.venue)],
+            ["Out", esc(p.outcome || "-")],
+            ["Qty", esc(qty(p.quantity))],
+            ["Avg", esc(price(p.avg_cost))],
+            ["MV", money(p.market_value)],
+            ["Slug", esc((p.symbol || "-").toString().slice(0, 64))],
+          ]
+        )).join("");
+      }
 
       const rows = intents.intents || [];
-      document.getElementById("intents-rows").innerHTML = rows.length ? rows.map(i => `
-        <tr>
-          <td>${esc(i.strategy_id)}</td>
-          <td>${esc(i.symbol)}</td>
-          <td>${esc(i.side)}</td>
-          <td class="mono">${esc(i.quantity)}</td>
-          <td>${esc(i.state)}</td>
-          <td class="thesis">${esc((i.rationale || i.reject_reason || "—").toString().slice(0, 80))}</td>
-        </tr>`).join("") : `<tr><td colspan="6" class="hint">No intents yet</td></tr>`;
+      const intentRows = document.getElementById("intents-rows");
+      const intentCards = document.getElementById("intents-cards");
+      if (!rows.length) {
+        intentRows.innerHTML = `<tr><td colspan="6" class="hint">No intents yet</td></tr>`;
+        intentCards.innerHTML = `<div class="hint">No intents yet</div>`;
+      } else {
+        intentRows.innerHTML = rows.map(i => `
+          <tr>
+            <td>${esc(i.strategy_id)}</td>
+            <td>${marketCell(i.question || i.title || i.thesis, i.symbol)}</td>
+            <td>${esc(i.side)}</td>
+            <td class="mono">${esc(qty(i.quantity))}</td>
+            <td>${esc(i.state)}</td>
+            <td class="thesis">${esc((i.rationale || i.reject_reason || "-").toString().slice(0, 80))}</td>
+          </tr>`).join("");
+        intentCards.innerHTML = rows.map(i => kvCard(
+          esc(humanTitle(i.question || i.title || i.thesis, i.symbol).slice(0, 80)),
+          [
+            ["Strategy", esc(i.strategy_id)],
+            ["Side", esc(i.side)],
+            ["Qty", esc(qty(i.quantity))],
+            ["State", esc(i.state)],
+            ["Rationale", esc((i.rationale || i.reject_reason || "-").toString().slice(0, 100))],
+          ]
+        )).join("");
+      }
     }
 
     async function runCommand(cmd) {
@@ -693,7 +984,7 @@
         setCmdStatus("Paste ADMIN_API_TOKEN first", "warn");
         return;
       }
-      setCmdStatus("running…");
+      setCmdStatus("running...");
       let path = "";
       let body = { reason };
       if (cmd === "tick") path = "/admin/tick";

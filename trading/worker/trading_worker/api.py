@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from fastapi import Depends, FastAPI, HTTPException, Query, Request
-from fastapi.responses import HTMLResponse
+from fastapi.responses import HTMLResponse, Response
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 
 if TYPE_CHECKING:
@@ -71,10 +71,12 @@ def create_app(state: WorkerState, worker: AutonomousWorker | None = None) -> Fa
         venues = list(state.active_venues)
         if worker is not None and not venues:
             venues = [v.value for v in worker.adapters_by_venue]
-        # Keep feed_health accurate on cold starts (not_queried) and after ticks.
-        if worker is not None and worker.feeds is not None:
-            state.feed_health = worker.feeds.health_snapshot()
-            state.live_feeds_enabled = worker.feeds.enabled
+        # Keep feed_health + commander controls accurate across warm instances.
+        if worker is not None:
+            await worker._hydrate_control_state()
+            if worker.feeds is not None:
+                state.feed_health = worker.feeds.health_snapshot()
+                state.live_feeds_enabled = worker.feeds.enabled
             worker._sync_agent_state_view()
         live_flags = dict(state.venue_live_flags)
         known = ("kalshi", "okx_us", "polymarket_us", "public", "paper")
@@ -88,6 +90,22 @@ def create_app(state: WorkerState, worker: AutonomousWorker | None = None) -> Fa
         dd_limit = "15"
         if worker is not None:
             dd_limit = str(worker.risk.config.max_drawdown_pct)
+        runtime_src = getattr(state, "runtime_state_source", "defaults")
+        # Ledger hydration from Neon worker_state is current; agent-state "stale"
+        # only refers to the optional external holdings bundle, not the equity tile.
+        ledger_fresh = runtime_src in (
+            "worker_state",
+            "equity_snapshot",
+            "positions",
+            "seed",
+        )
+        source_label = {
+            "worker_state": "ledger (Neon worker_state)",
+            "equity_snapshot": "ledger (equity snapshot)",
+            "positions": "ledger (positions)",
+            "seed": "ledger (seeded)",
+            "defaults": "defaults",
+        }.get(runtime_src, f"ledger ({runtime_src})")
         return {
             "mode": state.mode.value,
             "platform_mode": getattr(state, "platform_mode", "dual"),
@@ -116,9 +134,11 @@ def create_app(state: WorkerState, worker: AutonomousWorker | None = None) -> Fa
             "feed_health": dict(state.feed_health),
             "agent_state_loaded_from": state.agent_state_loaded_from,
             "agent_state_stale": state.agent_state_stale,
-            "runtime_state_source": getattr(state, "runtime_state_source", "defaults"),
+            "runtime_state_source": runtime_src,
+            "ledger_source_label": source_label,
+            "ledger_fresh": ledger_fresh,
             "overlap_exposure": dict(state.overlap_exposure),
-            "disclaimer": "PAPER MODE — analysis only, not financial advice.",
+            "disclaimer": "PAPER MODE / analysis only: not financial advice.",
         }
 
     @app.get("/positions")
@@ -279,7 +299,7 @@ def create_app(state: WorkerState, worker: AutonomousWorker | None = None) -> Fa
         refresh: bool = Query(False),
         limit: int = Query(20, ge=1, le=50),
     ) -> dict[str, Any]:
-        """Latest Trade Helper setups (decision-support only — never places orders).
+        """Latest Trade Helper setups (decision-support only; never places orders).
 
         ``?refresh=true`` generates fresh setups on demand (cooldown-guarded).
         """
@@ -559,8 +579,20 @@ def create_app(state: WorkerState, worker: AutonomousWorker | None = None) -> Fa
             "equity": equity_body,
             "feed_health": status_body.get("feed_health") or {},
             "audit": audit,
-            "disclaimer": "PAPER MODE — analysis only, not financial advice.",
+            "disclaimer": "PAPER MODE / analysis only: not financial advice.",
         }
+
+    @app.get("/favicon.ico")
+    async def favicon() -> Response:
+        """Tiny SVG mark so browsers stop 404-ing /favicon.ico."""
+        svg = (
+            '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32">'
+            '<rect width="32" height="32" rx="8" fill="#0a0b0d"/>'
+            '<text x="16" y="22" text-anchor="middle" font-size="16" '
+            'font-family="system-ui,sans-serif" font-weight="700" fill="#7aa2ff">P</text>'
+            "</svg>"
+        )
+        return Response(content=svg, media_type="image/svg+xml")
 
     @app.get("/admin/audit")
     async def admin_audit(

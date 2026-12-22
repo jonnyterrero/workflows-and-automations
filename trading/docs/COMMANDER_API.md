@@ -1,4 +1,4 @@
-# Commander API — Polybot trading bot control plane
+# Commander API: Polybot trading bot control plane
 
 Authenticated HTTP controls so the main trading bot (and the dashboard) can
 operate Stage 0 **paper** mode. All write routes require:
@@ -140,6 +140,6 @@ Same paper Stage 0 tick used by Vercel Hobby cron / GitHub Actions.
 ## Notes for the trading bot
 
 1. Prefer `GET /admin/commander` for a single refresh, then issue one write at a time.
-2. Always send a `reason` string — it is persisted in `admin_audit_log` (Neon).
+2. Always send a `reason` string: it is persisted in `admin_audit_log` (Neon).
 3. Dashboard stores the token in `localStorage` for operator convenience; the bot
    should keep `ADMIN_API_TOKEN` in its own secret store.

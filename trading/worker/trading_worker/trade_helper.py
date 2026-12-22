@@ -150,7 +150,7 @@ def setup_from_intel_signal(
         catalysts=catalysts,
         risk_note=signal.risk_note
         or (
-            "Paper / decision-support only — leverage off; never auto-executes. "
+            "Paper / decision-support only: leverage off; never auto-executes. "
             "Confirm liquidity and settlement rules before any live opt-in."
         ),
         created_at=now,
@@ -200,7 +200,7 @@ def setup_from_spot_quote(
         confidence=_clamp_confidence(confidence),
         catalysts=list(catalysts or [f"feed:{venue}:{symbol.upper()}"]),
         risk_note=(
-            "Paper / decision-support only — leverage off; never places orders. "
+            "Paper / decision-support only: leverage off; never places orders. "
             "Stop/target are rule-based, not a forecast."
         ),
         created_at=now,

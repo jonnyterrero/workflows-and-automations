@@ -482,7 +482,7 @@ def generate_trade_helpers(
             continue
 
         risk = (
-            "Paper / decision-support only — prediction markets can gap; "
+            "Paper / decision-support only: prediction markets can gap; "
             "confirm liquidity and settlement rules before any live opt-in."
         )
         if row.category in ("macro", "crypto"):

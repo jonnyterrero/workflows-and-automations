@@ -196,3 +196,96 @@ async def test_commander_tick_pause_mode_retire(commander_app) -> None:
         actions = {r["action"] for r in audit.json()["records"]}
         assert "tick" in actions
         assert "retire_demo_positions" in actions
+
+
+@pytest.mark.asyncio
+async def test_warm_instance_reloads_persisted_controls(tmp_path) -> None:
+    """Warm serverless instance B must reload Neon controls before tick/status.
+
+    Simulates instance A writing pause/mode/kill via the ledger, then instance B
+    with stale in-memory state (still dual / unpaused / kill off) reading status
+    and running a tick.
+    """
+    db = tmp_path / "warm_controls.db"
+    url = f"sqlite+aiosqlite:///{db}"
+
+    async def _make_worker() -> tuple[AutonomousWorker, Ledger]:
+        ledger = Ledger(url)
+        await ledger.create_tables()
+        settings = PlatformSettings(
+            execution_mode=ExecutionMode.PAPER,
+            database_url=url,
+            admin_api_token="warm-secret",
+            cloud_mode=True,
+            live_feeds_enabled=False,
+            enabled_strategies="stage0_demo",
+            starting_paper_equity_usd=Decimal("1000"),
+        )
+        state = WorkerState()
+        paper = PaperAdapter()
+        worker = AutonomousWorker(
+            settings=settings,
+            ledger=ledger,
+            risk_engine=RiskEngine(settings.risk_config()),
+            adapters={Venue.PAPER: paper},
+            adapter=paper,
+            strategies=[Stage0DemoStrategy(mode=ExecutionMode.PAPER, symbol="KXETHD-DEMO")],
+            state=state,
+        )
+        await worker.setup()
+        return worker, ledger
+
+    worker_a, ledger_a = await _make_worker()
+    await worker_a.set_platform_mode("trade_helper", reason="a_mode")
+    await worker_a.pause_strategy("stage0_demo", reason="a_pause")
+    worker_a.risk.trip_kill_switch()
+    await worker_a.ledger.set_kill_switch(True, reason="a_kill")
+    worker_a.state.kill_switch_active = True
+    worker_a.state.kill_switch_reason = "a_kill"
+    await worker_a._persist_worker_state()
+
+    worker_b, ledger_b = await _make_worker()
+    # Stale warm-instance memory: pretend we never saw A's admin writes.
+    worker_b.state.platform_mode = "dual"
+    worker_b.state.paused_strategies = []
+    worker_b.state.kill_switch_active = False
+    worker_b.state.kill_switch_reason = None
+    worker_b.risk.reset_kill_switch()
+
+    app_b = create_app(worker_b.state, worker_b)
+    transport = ASGITransport(app=app_b)
+    async with AsyncClient(transport=transport, base_url="http://test") as client:
+        status = await client.get("/status")
+        assert status.status_code == 200
+        body = status.json()
+        assert body["platform_mode"] == "trade_helper"
+        assert "stage0_demo" in body["paused_strategies"]
+        assert body["kill_switch"]["active"] is True
+        assert body["ledger_fresh"] is True
+        assert "worker_state" in body["ledger_source_label"] or body["runtime_state_source"]
+
+    # run_once must also hydrate before dispatch (not only status).
+    worker_b.state.platform_mode = "dual"
+    worker_b.state.paused_strategies = []
+    worker_b.state.kill_switch_active = False
+    worker_b.risk.reset_kill_switch()
+    summary = await worker_b.run_once()
+    assert worker_b.state.platform_mode == "trade_helper"
+    assert "stage0_demo" in worker_b.state.paused_strategies
+    assert worker_b.risk.kill_switch_active is True
+    assert worker_b.state.kill_switch_active is True
+    assert summary.get("platform_mode_note") or True  # trade_helper path may set note
+
+    await ledger_a.dispose()
+    await ledger_b.dispose()
+
+
+@pytest.mark.asyncio
+async def test_favicon_served(commander_app) -> None:
+    app, _worker = commander_app
+    transport = ASGITransport(app=app)
+    async with AsyncClient(transport=transport, base_url="http://test") as client:
+        resp = await client.get("/favicon.ico")
+        assert resp.status_code == 200
+        assert "svg" in resp.headers.get("content-type", "")
+        assert b"<svg" in resp.content

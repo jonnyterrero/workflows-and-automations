@@ -242,7 +242,19 @@ async def test_warm_instance_reloads_persisted_controls(tmp_path) -> None:
     await worker_a.ledger.set_kill_switch(True, reason="a_kill")
     worker_a.state.kill_switch_active = True
     worker_a.state.kill_switch_reason = "a_kill"
-    await worker_a._persist_worker_state()
+    # Persist worker_state with kill=False to prove hydrate trusts kill_switch_state.
+    await worker_a.ledger.upsert_worker_state(
+        cash_usd=worker_a.state.cash_usd,
+        equity_usd=worker_a.state.equity_usd,
+        realized_pnl_usd=worker_a.state.realized_pnl_usd,
+        unrealized_pnl_usd=worker_a.state.unrealized_pnl_usd,
+        peak_equity_usd=worker_a.state.peak_equity_usd or worker_a.state.equity_usd,
+        drawdown_pct=worker_a.state.drawdown_pct,
+        loops_completed=worker_a.state.loops_completed,
+        kill_switch_active=False,
+        kill_switch_reason=None,
+        mode=worker_a.settings.execution_mode,
+    )
 
     worker_b, ledger_b = await _make_worker()
     # Stale warm-instance memory: pretend we never saw A's admin writes.

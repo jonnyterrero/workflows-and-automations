@@ -243,12 +243,11 @@ class AutonomousWorker:
         self.state.platform_mode = mode
         self.state.paused_strategies = list(ctrl.get("paused_strategies") or [])
 
+        # kill_switch_state is authoritative. Do not override from worker_state:
+        # admin trips write the kill table first, then await audit/alerts before
+        # mirroring into worker_state; a concurrent /status hydrate must not
+        # clobber a fresh trip with a stale worker_state=False snapshot.
         active, reason = await self.ledger.get_kill_switch()
-        # Prefer worker_state when present (admin writes both tables).
-        ws = await self.ledger.get_worker_state()
-        if ws is not None:
-            active = bool(ws["kill_switch_active"])
-            reason = ws.get("kill_switch_reason") if active else None
         self.risk._kill_switch_active = bool(active)
         self.state.kill_switch_active = bool(active)
         self.state.kill_switch_reason = reason if active else None

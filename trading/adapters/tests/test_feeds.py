@@ -14,6 +14,8 @@ from trading_adapters.feeds import (
     OKX_PUBLIC_TICKER,
     POLYMARKET_GAMMA_MARKETS,
     LiveMarketFeeds,
+    is_crypto_feed_symbol,
+    looks_like_prediction_market,
 )
 from trading_adapters.paper import PaperAdapter
 
@@ -25,6 +27,62 @@ async def test_feeds_disabled_returns_none() -> None:
     assert await feeds.get_equity_quote("VOO") is None
     assert await feeds.get_kalshi_markets() == []
     assert await feeds.get_polymarket_markets() == []
+    await feeds.aclose()
+
+
+def test_event_slugs_are_not_crypto_feed_symbols() -> None:
+    assert is_crypto_feed_symbol("BTC-USD") is True
+    assert is_crypto_feed_symbol("ETH-USDT") is True
+    assert is_crypto_feed_symbol("SOL") is True
+    slug = "WILL-CHINA-INVADE-TAIWAN-BEFORE-2027"
+    assert is_crypto_feed_symbol(slug) is False
+    assert is_crypto_feed_symbol(f"{slug}-USDT") is False
+    assert looks_like_prediction_market(slug) is True
+    assert looks_like_prediction_market("KXETHD-25MAR") is True
+    assert looks_like_prediction_market("BTC-USD") is False
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_get_crypto_quote_skips_prediction_market_slugs() -> None:
+    feeds = LiveMarketFeeds(enabled=True)
+    # If the guard fails, these would fire and the test would see OKX traffic.
+    okx_route = respx.get(OKX_PUBLIC_TICKER).mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "code": "0",
+                "data": [
+                    {
+                        "instId": "WILL-CHINA-INVADE-TAIWAN-BEFORE-2027-USDT",
+                        "last": "1",
+                        "bidPx": "1",
+                        "askPx": "1",
+                    }
+                ],
+            },
+        )
+    )
+    cb_route = respx.get(url__regex=r"https://api\.exchange\.coinbase\.com/.*").mock(
+        return_value=httpx.Response(200, json={"bid": "1", "ask": "1", "price": "1"})
+    )
+    respx.get(POLYMARKET_GAMMA_MARKETS).mock(
+        return_value=httpx.Response(
+            200,
+            json=[{"slug": "will-china-invade-taiwan-before-2027", "outcomePrices": '["0.22","0.78"]'}],
+        )
+    )
+    slug = "will-china-invade-taiwan-before-2027"
+    assert await feeds.get_crypto_quote(slug) is None
+    assert await feeds.get_crypto_quote(f"{slug}-USDT") is None
+    assert okx_route.call_count == 0
+    assert cb_route.call_count == 0
+    # get_quote should route to Polymarket, never crypto.
+    quote = await feeds.get_quote(slug)
+    assert quote is not None
+    assert quote.asset_class == AssetClass.BINARY_EVENT
+    assert okx_route.call_count == 0
+    assert cb_route.call_count == 0
     await feeds.aclose()
 
 

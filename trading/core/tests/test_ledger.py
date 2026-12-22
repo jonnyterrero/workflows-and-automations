@@ -179,3 +179,121 @@ async def test_worker_state_and_trade_setups(ledger: Ledger) -> None:
     )
     assert readiness[0]["ready_for_live"] is False
     assert any("ticks" in b for b in readiness[0]["blockers"])
+
+
+@pytest.mark.asyncio
+async def test_long_polymarket_slug_persists_in_trade_setups(ledger: Ledger) -> None:
+    long_slug = (
+        "will-china-invade-taiwan-before-2027-and-will-us-intervene-militarily-"
+        "with-carrier-strike-group-deployed"
+    )
+    assert len(long_slug) > 64
+    assert len(long_slug) <= 256
+
+    await ledger.save_trade_setups(
+        [
+            {
+                "setup_id": "setup-long-slug",
+                "venue": "polymarket_us",
+                "symbol": long_slug,
+                "direction": "BUY",
+                "thesis": "intel long slug",
+                "entry": "0.22",
+                "target_exit": "0.35",
+                "stop_loss": "0.15",
+                "position_size_usd": "25",
+                "risk_reward_ratio": "1.5",
+                "confidence": "0.55",
+                "catalysts": ["intel:polymarket"],
+                "risk_note": "paper only",
+            }
+        ],
+        batch_id="long-slug-batch",
+    )
+    setups = await ledger.list_latest_trade_setups()
+    assert len(setups) == 1
+    assert setups[0]["symbol"] == long_slug
+
+
+@pytest.mark.asyncio
+async def test_readiness_realized_pnl_zero_on_open_only_buys(ledger: Ledger) -> None:
+    """Open buy fills must not appear as negative realized P&L / expectancy."""
+    strategy_id = "stage0_public_rebalance"
+    intent = OrderIntent(
+        strategy_id=strategy_id,
+        venue=Venue.PAPER,
+        symbol="VOO",
+        asset_class=AssetClass.EQUITY,
+        side=OrderSide.BUY,
+        quantity=Decimal("1"),
+        limit_price=Decimal("300.25"),
+        mode=ExecutionMode.PAPER,
+        state=OrderState.FILLED,
+    )
+    await ledger.save_order_intent(intent)
+    await ledger.save_fill(
+        Fill(
+            order_id=intent.id,
+            venue=Venue.PAPER,
+            symbol="VOO",
+            side=OrderSide.BUY,
+            quantity=Decimal("1"),
+            price=Decimal("300.25"),
+            fee_usd=Decimal("0"),
+            mode=ExecutionMode.PAPER,
+        )
+    )
+
+    stats = await ledger.get_strategy_stats(strategy_id)
+    assert stats.trade_count == 0
+    assert stats.net_expectancy_usd == Decimal("0")
+
+    readiness = await ledger.strategy_readiness(
+        [strategy_id],
+        mode=ExecutionMode.PAPER,
+        loops_completed=10,
+        kill_switch_active=False,
+        min_ticks=1,
+        min_fills=1,
+    )
+    assert readiness[0]["fills_total"] == 1
+    assert Decimal(readiness[0]["realized_pnl"]) == Decimal("0")
+    assert Decimal(readiness[0]["expectancy_usd"]) == Decimal("0")
+
+    # Closing sell should produce positive realized P&L.
+    sell_intent = OrderIntent(
+        strategy_id=strategy_id,
+        venue=Venue.PAPER,
+        symbol="VOO",
+        asset_class=AssetClass.EQUITY,
+        side=OrderSide.SELL,
+        quantity=Decimal("1"),
+        limit_price=Decimal("310"),
+        mode=ExecutionMode.PAPER,
+        state=OrderState.FILLED,
+    )
+    await ledger.save_order_intent(sell_intent)
+    await ledger.save_fill(
+        Fill(
+            order_id=sell_intent.id,
+            venue=Venue.PAPER,
+            symbol="VOO",
+            side=OrderSide.SELL,
+            quantity=Decimal("1"),
+            price=Decimal("310"),
+            fee_usd=Decimal("0"),
+            mode=ExecutionMode.PAPER,
+        )
+    )
+    stats2 = await ledger.get_strategy_stats(strategy_id)
+    assert stats2.trade_count == 1
+    assert stats2.net_expectancy_usd == Decimal("9.75")
+    readiness2 = await ledger.strategy_readiness(
+        [strategy_id],
+        mode=ExecutionMode.PAPER,
+        loops_completed=10,
+        kill_switch_active=False,
+        min_ticks=1,
+        min_fills=1,
+    )
+    assert Decimal(readiness2[0]["realized_pnl"]) == Decimal("9.75")

@@ -580,14 +580,21 @@ class AutonomousWorker:
         if isinstance(paper, PaperAdapter):
             from trading_core.models import AssetClass, VenueQuote
 
+            from trading_worker.intel import MAX_SYMBOL_LEN, is_tradable_binary_price
+
             for row in result.snapshots:
                 sym = row.symbol_or_slug
-                if not sym or len(sym) > 64:
+                if not sym or len(sym) > MAX_SYMBOL_LEN:
+                    continue
+                yes = row.yes_price
+                # Skip extreme tails — VenueQuote rejects prices outside [$0.01, $0.99].
+                if not is_tradable_binary_price(yes):
                     continue
                 half = min(row.spread / 2, Decimal("0.05"))
-                yes = row.yes_price
                 yb = max(yes - half, Decimal("0.01"))
                 ya = min(yes + half, Decimal("0.99"))
+                # Keep last inside the tradable band for validation.
+                last = min(max(yes, Decimal("0.01")), Decimal("0.99"))
                 paper.set_quote(
                     VenueQuote(
                         venue=Venue.PAPER,
@@ -595,7 +602,7 @@ class AutonomousWorker:
                         asset_class=AssetClass.BINARY_EVENT,
                         bid=yb,
                         ask=ya,
-                        last=yes,
+                        last=last,
                         yes_bid=yb,
                         yes_ask=ya,
                         no_bid=max(Decimal("1") - ya, Decimal("0.01")),

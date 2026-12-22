@@ -14,12 +14,15 @@ from trading_core.models import ExecutionMode
 
 from trading_worker.api import create_app
 from trading_worker.intel import (
+    KALSHI_EVENTS_URL,
     KALSHI_PUBLIC_URL,
     POLYMARKET_GAMMA_URL,
     IntelEngine,
     apply_probability_deltas,
     classify_category,
     generate_trade_helpers,
+    is_kalshi_combo_market,
+    is_tradable_binary_price,
     parse_kalshi_market,
     parse_polymarket_market,
 )
@@ -125,13 +128,31 @@ def test_deltas_and_trade_helpers() -> None:
     assert "Paper" in signals[0].risk_note or "paper" in signals[0].risk_note.lower()
 
 
+def _mock_kalshi_http() -> None:
+    """Events endpoint preferred; /markets used as fallback / supplement."""
+    respx.get(KALSHI_EVENTS_URL).mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "events": [
+                    {
+                        "title": "ETH above $4000?",
+                        "markets": SAMPLE_KALSHI["markets"],
+                    }
+                ]
+            },
+        )
+    )
+    respx.get(KALSHI_PUBLIC_URL).mock(return_value=httpx.Response(200, json=SAMPLE_KALSHI))
+
+
 @respx.mock
 @pytest.mark.asyncio
 async def test_intel_engine_refresh_mocked_http() -> None:
     respx.get(POLYMARKET_GAMMA_URL).mock(
         return_value=httpx.Response(200, json=SAMPLE_POLYMARKET)
     )
-    respx.get(KALSHI_PUBLIC_URL).mock(return_value=httpx.Response(200, json=SAMPLE_KALSHI))
+    _mock_kalshi_http()
 
     engine = IntelEngine(enabled=True, timeout_seconds=2.0)
     result = await engine.refresh()
@@ -149,7 +170,7 @@ async def test_intel_engine_refresh_mocked_http() -> None:
 @pytest.mark.asyncio
 async def test_intel_engine_graceful_timeout() -> None:
     respx.get(POLYMARKET_GAMMA_URL).mock(side_effect=httpx.TimeoutException("boom"))
-    respx.get(KALSHI_PUBLIC_URL).mock(return_value=httpx.Response(200, json=SAMPLE_KALSHI))
+    _mock_kalshi_http()
 
     engine = IntelEngine(enabled=True, timeout_seconds=1.0)
     result = await engine.refresh()
@@ -234,6 +255,87 @@ async def test_strategy_live_market_selection(monkeypatch) -> None:
     assert kx._resolve_candidates(adapter=None) == ["KXETHD-DEMO"]  # type: ignore[arg-type]
 
 
+def test_parse_kalshi_dollars_and_filter_combos() -> None:
+    now = datetime.now(UTC)
+    dollars = parse_kalshi_market(
+        {
+            "ticker": "KXBTCD-26APR",
+            "event_ticker": "KXBTCD",
+            "title": "BTC above 100k?",
+            "yes_bid_dollars": "0.4500",
+            "yes_ask_dollars": "0.4700",
+            "last_price_dollars": "0.4600",
+            "volume_24h": 8000,
+            "open_interest": 15000,
+            "status": "open",
+        },
+        captured_at=now,
+    )
+    assert dollars is not None
+    assert dollars.yes_price == Decimal("0.46")
+    assert dollars.spread == Decimal("0.02")
+
+    combo = {
+        "ticker": "KXMVE-FOO-1",
+        "event_ticker": "KXMVE-FOO",
+        "mve_collection_ticker": "KXMVECOL",
+        "title": "combo",
+        "yes_bid_dollars": "0.10",
+        "yes_ask_dollars": "0.20",
+        "last_price_dollars": "0.15",
+    }
+    assert is_kalshi_combo_market(combo) is True
+    assert parse_kalshi_market(combo, captured_at=now) is None
+
+    zeroed = parse_kalshi_market(
+        {
+            "ticker": "KXZERO-1",
+            "event_ticker": "KXZERO",
+            "title": "zero book",
+            "yes_bid_dollars": "0",
+            "yes_ask_dollars": "0",
+            "last_price_dollars": "0",
+        },
+        captured_at=now,
+    )
+    assert zeroed is None
+
+
+def test_parse_polymarket_skips_extreme_binary_prices() -> None:
+    now = datetime.now(UTC)
+    assert is_tradable_binary_price(Decimal("0.0045")) is False
+    assert is_tradable_binary_price(Decimal("0.995")) is False
+    assert is_tradable_binary_price(Decimal("0.42")) is True
+
+    extreme = parse_polymarket_market(
+        {
+            "id": "666861",
+            "slug": "near-zero-tail",
+            "question": "Will something extremely unlikely happen?",
+            "outcomePrices": '["0.0045","0.9955"]',
+            "bestBid": "0.004",
+            "bestAsk": "0.005",
+            "volume24hr": "1000",
+            "liquidity": "500",
+        },
+        captured_at=now,
+    )
+    assert extreme is None
+
+    rich = parse_polymarket_market(
+        {
+            "id": "999",
+            "slug": "near-certain",
+            "question": "Will the sun rise?",
+            "outcomePrices": '["0.995","0.005"]',
+            "volume24hr": "1000",
+            "liquidity": "500",
+        },
+        captured_at=now,
+    )
+    assert rich is None
+
+
 @respx.mock
 @pytest.mark.asyncio
 async def test_intel_endpoint(tmp_path, monkeypatch) -> None:
@@ -242,7 +344,7 @@ async def test_intel_endpoint(tmp_path, monkeypatch) -> None:
     respx.get(POLYMARKET_GAMMA_URL).mock(
         return_value=httpx.Response(200, json=SAMPLE_POLYMARKET)
     )
-    respx.get(KALSHI_PUBLIC_URL).mock(return_value=httpx.Response(200, json=SAMPLE_KALSHI))
+    _mock_kalshi_http()
 
     led = Ledger(f"sqlite+aiosqlite:///{tmp_path / 'api-intel.db'}")
     state = WorkerState()

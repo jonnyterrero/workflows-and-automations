@@ -23,15 +23,23 @@ logger = logging.getLogger("trading_worker.intel")
 
 POLYMARKET_GAMMA_URL = "https://gamma-api.polymarket.com/markets"
 KALSHI_PUBLIC_URL = "https://api.elections.kalshi.com/trade-api/v2/markets"
+KALSHI_EVENTS_URL = "https://api.elections.kalshi.com/trade-api/v2/events"
 
 DEFAULT_TIMEOUT_SECONDS = 8.0
 DEFAULT_LIMIT = 25
+KALSHI_PAGE_LIMIT = 100
+KALSHI_MAX_PAGES = 3
 
 # Liquidity / spread gates for Trade Helper signals
 MIN_HELPER_LIQUIDITY = Decimal("5000")
 MIN_HELPER_VOLUME_24H = Decimal("1000")
 MAX_HELPER_SPREAD = Decimal("0.08")
 MIN_HELPER_DELTA = Decimal("0.02")
+
+# Tradable binary band — near-0%/near-100% tails are skipped (not clamped).
+MIN_BINARY_PRICE = Decimal("0.01")
+MAX_BINARY_PRICE = Decimal("0.99")
+MAX_SYMBOL_LEN = 256
 
 CATEGORIES = ("macro", "crypto", "equities", "politics", "sports", "other")
 
@@ -120,6 +128,13 @@ def _dec(value: Any) -> Decimal | None:
 
 def _clamp_prob(value: Decimal) -> Decimal:
     return min(max(value, Decimal("0")), Decimal("1"))
+
+
+def is_tradable_binary_price(price: Decimal | None) -> bool:
+    """True when price is inside the VenueQuote binary band [$0.01, $0.99]."""
+    if price is None:
+        return False
+    return MIN_BINARY_PRICE <= price <= MAX_BINARY_PRICE
 
 
 def classify_category(text: str) -> str:
@@ -233,7 +248,9 @@ class IntelRefreshResult:
         out: list[str] = []
         for row in rows:
             sym = row.symbol_or_slug
-            if not sym or len(sym) > 64:
+            if not sym or len(sym) > MAX_SYMBOL_LEN:
+                continue
+            if not is_tradable_binary_price(row.yes_price):
                 continue
             if row.spread > MAX_HELPER_SPREAD:
                 continue
@@ -289,6 +306,10 @@ def parse_polymarket_market(raw: dict[str, Any], *, captured_at: datetime) -> Ma
         # Approximate a one-cent book around mid when Gamma omits bid/ask.
         spread = Decimal("0.02")
 
+    # Skip non-tradable near-0% / near-100% tails (would fail VenueQuote validation).
+    if not is_tradable_binary_price(yes):
+        return None
+
     volume = _dec(raw.get("volume24hr") or raw.get("volume24h") or raw.get("volume"))
     liquidity = _dec(raw.get("liquidity") or raw.get("liquidityNum") or raw.get("liquidityClob"))
 
@@ -308,8 +329,36 @@ def parse_polymarket_market(raw: dict[str, Any], *, captured_at: datetime) -> Ma
     )
 
 
+def is_kalshi_combo_market(raw: dict[str, Any]) -> bool:
+    """True for multivariate / combo markets (KXMVE*) that dominate open pages."""
+    ticker = str(raw.get("ticker") or "").upper()
+    event_ticker = str(raw.get("event_ticker") or "").upper()
+    if ticker.startswith("KXMVE") or event_ticker.startswith("KXMVE"):
+        return True
+    if raw.get("mve_collection_ticker"):
+        return True
+    return False
+
+
+def _kalshi_dollar_or_cents(raw: dict[str, Any], dollar_key: str, cent_key: str) -> Decimal | None:
+    """Prefer Kalshi ``*_dollars`` (0–1 strings/floats); fall back to cent fields."""
+    dollars = _dec(raw.get(dollar_key))
+    if dollars is not None:
+        # Dollar fields are already in [0, 1] (e.g. "0.4500"); never divide by 100.
+        return _clamp_prob(dollars)
+    cents = _dec(raw.get(cent_key))
+    if cents is None:
+        return None
+    if cents > 1:
+        cents = cents / Decimal("100")
+    return _clamp_prob(cents)
+
+
 def parse_kalshi_market(raw: dict[str, Any], *, captured_at: datetime) -> MarketIntelRecord | None:
     """Normalize a Kalshi public market object into a MarketIntelRecord."""
+    if is_kalshi_combo_market(raw):
+        return None
+
     ticker = str(raw.get("ticker") or "").strip().upper() or None
     market_id = str(raw.get("event_ticker") or raw.get("ticker") or "").strip()
     if not ticker and not market_id:
@@ -318,25 +367,32 @@ def parse_kalshi_market(raw: dict[str, Any], *, captured_at: datetime) -> Market
         raw.get("title") or raw.get("subtitle") or raw.get("yes_sub_title") or ticker or market_id
     ).strip()
 
-    def _cents_to_prob(v: Decimal | None) -> Decimal | None:
-        if v is None:
-            return None
-        if v > 1:
-            v = v / Decimal("100")
-        return _clamp_prob(v)
+    yes_bid = _kalshi_dollar_or_cents(raw, "yes_bid_dollars", "yes_bid")
+    yes_ask = _kalshi_dollar_or_cents(raw, "yes_ask_dollars", "yes_ask")
+    last = _kalshi_dollar_or_cents(raw, "last_price_dollars", "last_price")
+    if last is None:
+        last = _kalshi_dollar_or_cents(raw, "last_price_dollars", "yes_price")
 
-    yes_bid = _cents_to_prob(_dec(raw.get("yes_bid")))
-    yes_ask = _cents_to_prob(_dec(raw.get("yes_ask")))
-    last = _cents_to_prob(_dec(raw.get("last_price") or raw.get("yes_price")))
+    # Skip zero-priced / empty books (common on combo leftovers).
+    if (
+        (yes_bid is None or yes_bid == 0)
+        and (yes_ask is None or yes_ask == 0)
+        and (last is None or last == 0)
+    ):
+        return None
 
     if yes_bid is not None and yes_ask is not None and yes_ask >= yes_bid:
         yes = _clamp_prob((yes_bid + yes_ask) / 2)
         spread = _clamp_prob(yes_ask - yes_bid)
-    elif last is not None:
+    elif last is not None and last > 0:
         yes = last
         spread = Decimal("0.02")
     else:
         return None
+
+    if not is_tradable_binary_price(yes):
+        return None
+
     no = _clamp_prob(Decimal("1") - yes)
 
     volume = _dec(raw.get("volume_24h") or raw.get("volume"))
@@ -385,6 +441,8 @@ def generate_trade_helpers(
     """Build Trade Helper signals for liquid, tight-spread markets."""
     candidates: list[tuple[float, TradeHelperSignal]] = []
     for row in records:
+        if not is_tradable_binary_price(row.yes_price):
+            continue
         liq = row.liquidity or Decimal(0)
         vol = row.volume_24h or Decimal(0)
         if row.spread > MAX_HELPER_SPREAD:
@@ -511,24 +569,100 @@ class IntelEngine:
             logger.warning("intel polymarket fetch failed: %s", exc)
             return [], msg
 
-    async def fetch_kalshi(self) -> tuple[list[MarketIntelRecord], str | None]:
-        captured_at = datetime.now(UTC)
-        try:
-            client = await self._http()
-            resp = await client.get(
-                KALSHI_PUBLIC_URL,
-                params={"status": "open", "limit": self.limit},
-            )
+    async def _fetch_kalshi_via_events(
+        self, client: httpx.AsyncClient, *, captured_at: datetime
+    ) -> list[MarketIntelRecord]:
+        """Prefer nested markets on open events — avoids combo-dominated /markets page 1."""
+        resp = await client.get(
+            KALSHI_EVENTS_URL,
+            params={
+                "status": "open",
+                "with_nested_markets": "true",
+                "limit": self.limit,
+            },
+        )
+        resp.raise_for_status()
+        payload = resp.json()
+        events = payload.get("events") or []
+        records: list[MarketIntelRecord] = []
+        seen: set[str] = set()
+        for event in events:
+            if not isinstance(event, dict):
+                continue
+            markets = event.get("markets") or []
+            for raw in markets:
+                if not isinstance(raw, dict):
+                    continue
+                # Inherit event title when market omits one.
+                if not raw.get("title") and event.get("title"):
+                    raw = {**raw, "title": event.get("title")}
+                parsed = parse_kalshi_market(raw, captured_at=captured_at)
+                if parsed is None:
+                    continue
+                key = parsed.ticker or parsed.market_id
+                if key in seen:
+                    continue
+                seen.add(key)
+                records.append(parsed)
+                if len(records) >= self.limit:
+                    return records
+        return records
+
+    async def _fetch_kalshi_via_markets(
+        self, client: httpx.AsyncClient, *, captured_at: datetime
+    ) -> list[MarketIntelRecord]:
+        """Paginate /markets while filtering combos and zero-priced books."""
+        records: list[MarketIntelRecord] = []
+        seen: set[str] = set()
+        cursor: str | None = None
+        for _ in range(KALSHI_MAX_PAGES):
+            params: dict[str, Any] = {"status": "open", "limit": KALSHI_PAGE_LIMIT}
+            if cursor:
+                params["cursor"] = cursor
+            resp = await client.get(KALSHI_PUBLIC_URL, params=params)
             resp.raise_for_status()
             payload = resp.json()
             markets = payload.get("markets") or []
-            records: list[MarketIntelRecord] = []
             for raw in markets:
                 if not isinstance(raw, dict):
                     continue
                 parsed = parse_kalshi_market(raw, captured_at=captured_at)
-                if parsed is not None:
-                    records.append(parsed)
+                if parsed is None:
+                    continue
+                key = parsed.ticker or parsed.market_id
+                if key in seen:
+                    continue
+                seen.add(key)
+                records.append(parsed)
+                if len(records) >= self.limit:
+                    return records
+            cursor = payload.get("cursor") or payload.get("next_cursor")
+            if not cursor or not markets:
+                break
+        return records
+
+    async def fetch_kalshi(self) -> tuple[list[MarketIntelRecord], str | None]:
+        captured_at = datetime.now(UTC)
+        try:
+            client = await self._http()
+            records: list[MarketIntelRecord] = []
+            try:
+                records = await self._fetch_kalshi_via_events(client, captured_at=captured_at)
+            except Exception as events_exc:  # noqa: BLE001 — fall back to /markets pages
+                logger.debug("intel kalshi events fetch failed, trying /markets: %s", events_exc)
+
+            if len(records) < self.limit:
+                paged = await self._fetch_kalshi_via_markets(client, captured_at=captured_at)
+                seen = {(r.ticker or r.market_id) for r in records}
+                for row in paged:
+                    key = row.ticker or row.market_id
+                    if key in seen:
+                        continue
+                    records.append(row)
+                    seen.add(key)
+                    if len(records) >= self.limit:
+                        break
+
             return records[: self.limit], None
         except Exception as exc:  # noqa: BLE001 — isolate venue failures per tick
             msg = f"kalshi: {exc}"

@@ -598,12 +598,23 @@
       return n.toFixed(2);
     }
     function esc(s) {
-      return String(s ?? "").replace(/[&<>"']/g, c => ({
+      return deEmDash(s).replace(/[&<>"']/g, c => ({
         "&":"&amp;","<":"&lt;",">":"&gt;","\"":"&quot;","'":"&#39;"
       }[c]));
     }
+    function deEmDash(s) {
+      return String(s ?? "").replace(/\u2014/g, ":").replace(/—/g, ":");
+    }
     function humanTitle(raw, fallback) {
-      const s = (raw || "").toString().trim();
+      let s = deEmDash(raw || "").trim();
+      // Prefer the market question embedded after the helper preface.
+      const q = s.match(/:\s*(Will |Who |What |When |Where |Is |Are |Does |Do |Can |Could |Should |Would )(.+)$/i);
+      if (q) {
+        s = (q[1] + q[2]).replace(/\s*\([^)]*\)\s*$/, "").trim();
+      } else if (s.includes(": ")) {
+        const after = s.split(": ").slice(1).join(": ").replace(/\s*\([^)]*\)\s*$/, "").trim();
+        if (after.length > 12) s = after;
+      }
       if (s) return s;
       const slug = (fallback || "").toString();
       if (!slug) return "-";
@@ -706,7 +717,7 @@
           ["Stop", esc(price(s.stop_loss))],
           ["Size", money(s.position_size_usd)],
           ["R:R", esc(ratio(s.risk_reward_ratio))],
-          ["Slug", esc((s.symbol || "-").toString().slice(0, 64))],
+          ["Slug", esc((s.symbol || "-").toString().slice(0, 40) + ((s.symbol || "").length > 40 ? "..." : ""))],
         ]);
       }).join("");
       return helper;

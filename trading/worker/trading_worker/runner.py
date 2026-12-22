@@ -25,6 +25,7 @@ from trading_core.models import ExecutionMode, Fill, OrderIntent, OrderState, Ve
 from trading_core.risk import RiskEngine, SimplePortfolio, StrategyStats, SymbolExposure
 
 from trading_worker.alerts import AlertNotifier
+from trading_worker.intel import IntelEngine, IntelRefreshResult
 from trading_worker.strategies.stage0_demo import Stage0DemoStrategy
 from trading_worker.strategies.stage0_kalshi import Stage0KalshiStrategy
 from trading_worker.strategies.stage0_okx_crypto import Stage0OkxCryptoStrategy
@@ -67,6 +68,12 @@ class WorkerState:
         self.agent_state_stale: bool = False
         self.agent_state_warnings: list[str] = []
         self.overlap_exposure: dict[str, Any] = {}
+        # Prediction-market intel (Polymarket Gamma + Kalshi public)
+        self.intel_last_batch_id: str | None = None
+        self.intel_errors: list[str] = []
+        self.intel_signal_count: int = 0
+        self.intel_snapshot_count: int = 0
+        self.intel_captured_at: str | None = None
 
 
 class AutonomousWorker:
@@ -84,6 +91,7 @@ class AutonomousWorker:
         agent_state_loader: AgentStateLoader | None = None,
         journal: TradingJournal | None = None,
         feeds: LiveMarketFeeds | None = None,
+        intel: IntelEngine | None = None,
     ) -> None:
         self.settings = settings or PlatformSettings()
         self.ledger = ledger or Ledger(self.settings.database_url)
@@ -91,6 +99,7 @@ class AutonomousWorker:
         self.agent_state: AgentStateSnapshot = self.agent_state_loader.load()
         self.journal = journal or self._build_journal()
         self.feeds = feeds if feeds is not None else self._build_feeds()
+        self.intel = intel if intel is not None else self._build_intel()
         protected = load_protected_symbols_from_policy(self.settings.policy_path)
         risk_cfg = RiskConfig(
             live_enabled=self.settings.live_enabled,
@@ -139,6 +148,9 @@ class AutonomousWorker:
             enabled=bool(self.settings.live_feeds_enabled),
             polygon_api_key=self.settings.polygon_api_key.strip() or None,
         )
+
+    def _build_intel(self) -> IntelEngine:
+        return IntelEngine(enabled=bool(self.settings.live_feeds_enabled))
 
     def _sync_venue_state(self) -> None:
         self.state.active_venues = [v.value for v in self.adapters_by_venue]
@@ -411,8 +423,72 @@ class AutonomousWorker:
                     await adapter.aclose()
             with suppress(Exception):
                 await self.alerts.aclose()
+            if self.intel is not None:
+                with suppress(Exception):
+                    await self.intel.aclose()
             await self.ledger.dispose()
             logger.info("worker stopped after %s loops", self.state.loops_completed)
+
+    async def refresh_intel(self) -> IntelRefreshResult | None:
+        """Refresh Polymarket + Kalshi intel when live feeds are enabled."""
+        if self.intel is None or not self.intel.enabled:
+            return None
+        previous = await self.ledger.get_latest_intel_yes_prices()
+
+        async def _persist(batch_id: str, records: list[Any]) -> None:
+            await self.ledger.save_intel_snapshots(batch_id, records)
+
+        result = await self.intel.refresh(
+            previous_yes_prices=previous,
+            persist=_persist,
+        )
+        self._apply_intel_to_strategies(result)
+        self.state.intel_last_batch_id = result.batch_id
+        self.state.intel_errors = list(result.errors)
+        self.state.intel_signal_count = len(result.signals)
+        self.state.intel_snapshot_count = len(result.snapshots)
+        self.state.intel_captured_at = result.captured_at.isoformat()
+        return result
+
+    def _apply_intel_to_strategies(self, result: IntelRefreshResult) -> None:
+        pm_syms = result.liquid_symbols("polymarket", limit=5)
+        kx_syms = result.liquid_symbols("kalshi", limit=5)
+        for strategy in self.strategies:
+            if isinstance(strategy, Stage0PolymarketUSStrategy):
+                strategy.apply_live_intel(pm_syms)
+            elif isinstance(strategy, Stage0KalshiStrategy):
+                strategy.apply_live_intel(kx_syms)
+        # Seed paper quotes so live slugs/tickers resolve without network on fill path.
+        paper = self.adapters_by_venue.get(Venue.PAPER)
+        if isinstance(paper, PaperAdapter):
+            from trading_core.models import AssetClass, VenueQuote
+
+            for row in result.snapshots:
+                sym = row.symbol_or_slug
+                if not sym or len(sym) > 64:
+                    continue
+                half = min(row.spread / 2, Decimal("0.05"))
+                yes = row.yes_price
+                yb = max(yes - half, Decimal("0.01"))
+                ya = min(yes + half, Decimal("0.99"))
+                paper.set_quote(
+                    VenueQuote(
+                        venue=Venue.PAPER,
+                        symbol=sym,
+                        asset_class=AssetClass.BINARY_EVENT,
+                        bid=yb,
+                        ask=ya,
+                        last=yes,
+                        yes_bid=yb,
+                        yes_ask=ya,
+                        no_bid=max(Decimal("1") - ya, Decimal("0.01")),
+                        no_ask=min(Decimal("1") - yb, Decimal("0.99")),
+                        fee_bps=Decimal("7") if row.venue == "kalshi" else Decimal("0"),
+                        volume_24h=row.volume_24h,
+                        settlement_source=f"intel_{row.venue}",
+                        raw={"intel": True, "venue": row.venue, "market_id": row.market_id},
+                    )
+                )
 
     async def run_once(self) -> dict[str, Any]:
         mode = self.settings.execution_mode
@@ -433,7 +509,24 @@ class AutonomousWorker:
             "rejected": 0,
             "fills": 0,
             "strategy_errors": {},
+            "intel": None,
         }
+
+        # Prediction-market intel refresh (never crashes the tick).
+        if self.feeds is not None and self.feeds.enabled:
+            try:
+                intel_result = await self.refresh_intel()
+                if intel_result is not None:
+                    summary["intel"] = {
+                        "batch_id": intel_result.batch_id,
+                        "snapshots": len(intel_result.snapshots),
+                        "signals": len(intel_result.signals),
+                        "errors": list(intel_result.errors),
+                    }
+            except Exception as exc:  # noqa: BLE001 — isolate intel from strategies
+                logger.warning("intel refresh failed: %s", exc)
+                self.state.intel_errors = [str(exc)]
+                summary["intel"] = {"errors": [str(exc)]}
 
         # Run strategies concurrently; isolate failures per strategy.
         async def _run_strategy(strategy: Strategy) -> dict[str, Any]:

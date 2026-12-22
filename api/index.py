@@ -140,6 +140,7 @@ async def run_cron_tick() -> dict[str, Any]:
         "elapsed_ms": elapsed_ms,
         "approved": int(summary.get("approved") or 0),
         "rejected": int(summary.get("rejected") or 0),
+        "intel": summary.get("intel"),
     }
 
 
@@ -177,6 +178,9 @@ def build_app() -> FastAPI:
             if worker.feeds is not None:
                 with suppress(Exception):
                     await worker.feeds.aclose()
+            if worker.intel is not None:
+                with suppress(Exception):
+                    await worker.intel.aclose()
             with suppress(Exception):
                 await worker.alerts.aclose()
             with suppress(Exception):

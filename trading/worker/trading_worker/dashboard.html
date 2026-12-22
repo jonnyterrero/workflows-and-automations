@@ -89,6 +89,20 @@
       <div id="feeds" style="margin-top:0.6rem"></div>
     </section>
     <section class="card">
+      <div class="label">Live Prediction Intel</div>
+      <div id="intel" style="margin-top:0.6rem" class="sub">Loading…</div>
+      <div style="overflow-x:auto;margin-top:0.65rem">
+        <table>
+          <thead>
+            <tr><th>Venue</th><th>Market</th><th>Yes</th><th>Δ</th><th>Cat</th></tr>
+          </thead>
+          <tbody id="intel-rows"></tbody>
+        </table>
+      </div>
+      <div class="label" style="margin-top:0.85rem">Trade Helpers</div>
+      <div id="intel-signals" style="margin-top:0.45rem" class="sub"></div>
+    </section>
+    <section class="card">
       <div class="label">Agent-state portfolio &amp; overlap</div>
       <div id="portfolio" style="margin-top:0.6rem" class="sub">Loading…</div>
     </section>
@@ -133,16 +147,18 @@
   <div class="footer">
     JSON: <a href="/status">/status</a> · <a href="/health">/health</a> ·
     <a href="/positions">/positions</a> · <a href="/risk">/risk</a> ·
-    <a href="/portfolio">/portfolio</a> · <a href="/journal">/journal</a>
+    <a href="/portfolio">/portfolio</a> · <a href="/journal">/journal</a> ·
+    <a href="/intel">/intel</a>
   </div>
   <script>
     async function load() {
-      const [status, risk, intents, portfolio, journal] = await Promise.all([
+      const [status, risk, intents, portfolio, journal, intel] = await Promise.all([
         fetch("/status").then(r => r.json()),
         fetch("/risk").then(r => r.json()),
         fetch("/intents?limit=8").then(r => r.json()),
         fetch("/portfolio").then(r => r.json()),
         fetch("/journal?limit=8").then(r => r.json()),
+        fetch("/intel?limit=8&movers=5").then(r => r.json()),
       ]);
       const ks = status.kill_switch || {};
       const kpi = document.getElementById("kpi");
@@ -192,6 +208,36 @@
         </div>
         ${(portfolio.warnings || []).slice(0, 3).map(w => `<div class="warn" style="margin-top:0.35rem;font-size:0.85rem">${w}</div>`).join("")}
       `;
+
+      const intelEl = document.getElementById("intel");
+      const intelEnabled = intel && intel.enabled;
+      const snapCount = (intel && (intel.snapshot_count || (intel.snapshots || []).length)) || 0;
+      const sigCount = (intel && (intel.signal_count || (intel.signals || []).length)) || 0;
+      intelEl.innerHTML = `
+        <span class="${intelEnabled ? "ok" : "warn"}">${intelEnabled ? "LIVE_FEEDS on" : "feeds off / paper demo"}</span>
+        · snapshots: <strong>${snapCount}</strong>
+        · helpers: <strong>${sigCount}</strong>
+        ${intel && intel.captured_at ? `· as_of ${intel.captured_at}` : ""}
+        ${(intel && intel.errors && intel.errors.length) ? `<div class="warn" style="margin-top:0.35rem;font-size:0.85rem">${intel.errors[0]}</div>` : ""}
+      `;
+      const intelBody = document.getElementById("intel-rows");
+      const movers = (intel && (intel.movers || []).length ? intel.movers : (intel && intel.snapshots) || []).slice(0, 6);
+      intelBody.innerHTML = movers.length ? movers.map(m => `
+        <tr>
+          <td>${m.venue || "—"}</td>
+          <td>${(m.question || m.symbol_or_slug || m.slug || m.ticker || "—").toString().slice(0, 42)}</td>
+          <td>${m.yes_price ?? "—"}</td>
+          <td class="${Number(m.delta_prob) > 0 ? "ok" : (Number(m.delta_prob) < 0 ? "bad" : "")}">${m.delta_prob ?? "—"}</td>
+          <td>${m.category || "—"}</td>
+        </tr>`).join("") : `<tr><td colspan="5" class="sub">No intel snapshots yet — enable LIVE_FEEDS_ENABLED and run a tick</td></tr>`;
+      const sigEl = document.getElementById("intel-signals");
+      const signals = (intel && intel.signals) || [];
+      sigEl.innerHTML = signals.length
+        ? signals.slice(0, 4).map(s =>
+            `<div style="margin-bottom:0.45rem"><span class="pill">${s.venue}</span> <strong>${s.suggested_side}</strong> ${s.symbol_or_slug}
+             <div class="sub">${(s.thesis || "").slice(0, 110)}</div></div>`
+          ).join("")
+        : `<span class="sub">No Trade Helper signals yet</span>`;
 
       document.getElementById("strategies").innerHTML = (status.active_strategies || [])
         .map(s => `<span class="pill">${s}</span>`).join(" ") || "<span class='sub'>none</span>";

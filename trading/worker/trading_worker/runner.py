@@ -231,13 +231,26 @@ class AutonomousWorker:
         await self._hydrate_control_state()
 
     async def _hydrate_control_state(self) -> None:
-        """Restore platform_mode + paused strategies from Neon/SQLite."""
+        """Reload platform_mode, paused strategies, and kill switch from the ledger.
+
+        Must run on every tick / status read so warm serverless instances pick up
+        commander changes written by another instance.
+        """
         ctrl = await self.ledger.get_control_state()
         mode = str(ctrl.get("platform_mode") or "dual").strip().lower()
         if mode not in ("autonomous", "trade_helper", "dual"):
             mode = "dual"
         self.state.platform_mode = mode
         self.state.paused_strategies = list(ctrl.get("paused_strategies") or [])
+
+        # kill_switch_state is authoritative. Do not override from worker_state:
+        # admin trips write the kill table first, then await audit/alerts before
+        # mirroring into worker_state; a concurrent /status hydrate must not
+        # clobber a fresh trip with a stale worker_state=False snapshot.
+        active, reason = await self.ledger.get_kill_switch()
+        self.risk._kill_switch_active = bool(active)
+        self.state.kill_switch_active = bool(active)
+        self.state.kill_switch_reason = reason if active else None
 
     async def _hydrate_runtime_state(self) -> None:
         """Restore cash/equity/loops/positions from ledger on cold serverless boot.
@@ -710,6 +723,9 @@ class AutonomousWorker:
                 )
 
     async def run_once(self) -> dict[str, Any]:
+        # Cross-instance commander sync: always re-read Neon controls before dispatch.
+        await self._hydrate_control_state()
+
         mode = self.settings.execution_mode
         portfolio = await self._portfolio_view()
         self.state.equity_usd = portfolio.equity_usd
@@ -720,7 +736,6 @@ class AutonomousWorker:
                 Decimal(0),
                 (peak - portfolio.equity_usd) / peak * Decimal(100),
             )
-        self.state.kill_switch_active = self.risk.kill_switch_active
 
         summary: dict[str, Any] = {
             "proposed": 0,
@@ -765,7 +780,7 @@ class AutonomousWorker:
         run_strategies = list(self.strategies)
         if self.state.platform_mode == "trade_helper":
             run_strategies = []
-            summary["platform_mode_note"] = "trade_helper — autonomous strategies skipped"
+            summary["platform_mode_note"] = "trade_helper: autonomous strategies skipped"
         elif paused:
             run_strategies = [s for s in self.strategies if s.id not in paused]
             summary["paused_strategies"] = sorted(paused)

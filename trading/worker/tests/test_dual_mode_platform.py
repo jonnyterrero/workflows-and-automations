@@ -342,6 +342,10 @@ async def test_dashboard_html_dual_mode_sections(shared_db) -> None:
         assert "Open Positions" in html
         assert "Recent Orders" in html or "Recent Intents" in html
         assert "PAPER MODE" in html
+        assert "analysis only, not financial advice" in html
+        assert "overflow-wrap: anywhere" not in html
+        assert "word-break: break-word" not in html
+        assert 'id="helper"' in html and 'span-12' in html
         assert "/trade-helper" in html
         assert "/readiness" in html
         assert "/equity" in html

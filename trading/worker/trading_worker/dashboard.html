@@ -147,7 +147,8 @@
       font-weight: 600;
       margin-top: 0.4rem;
       letter-spacing: -0.03em;
-      word-break: break-word;
+      overflow-wrap: break-word;
+      word-break: normal;
     }
     .value.sm { font-size: 1.15rem; }
     .hint { color: var(--muted); font-size: 0.78rem; margin-top: 0.35rem; }
@@ -201,20 +202,20 @@
       padding: 0.4rem 0.55rem;
       min-width: 140px;
     }
-    .table-wrap { margin-top: 0.5rem; min-width: 0; }
+    .table-wrap { margin-top: 0.5rem; min-width: 0; overflow-x: visible; }
     table.data {
       width: 100%;
       border-collapse: collapse;
       font-size: 0.8rem;
-      table-layout: fixed;
+      table-layout: auto;
     }
     table.data th, table.data td {
       text-align: left;
-      padding: 0.4rem 0.35rem;
+      padding: 0.45rem 0.5rem;
       border-bottom: 1px solid var(--line);
       vertical-align: top;
-      overflow-wrap: anywhere;
-      word-break: break-word;
+      overflow-wrap: normal;
+      word-break: normal;
     }
     table.data th {
       color: var(--muted);
@@ -222,17 +223,37 @@
       text-transform: uppercase;
       letter-spacing: 0.06em;
       font-weight: 600;
+      white-space: nowrap;
     }
-    .title-primary { font-weight: 500; line-height: 1.35; }
+    .title-primary {
+      font-weight: 500;
+      line-height: 1.4;
+      overflow-wrap: break-word;
+      word-break: normal;
+      max-width: 36rem;
+    }
     .title-slug {
       color: var(--muted);
       font-size: 0.7rem;
       font-family: var(--mono);
       margin-top: 0.15rem;
-      overflow-wrap: anywhere;
+      overflow-wrap: break-word;
+      word-break: normal;
     }
-    .thesis { color: var(--muted); font-size: 0.75rem; margin-top: 0.15rem; }
+    .thesis {
+      color: var(--muted);
+      font-size: 0.75rem;
+      margin-top: 0.15rem;
+      overflow-wrap: break-word;
+      word-break: normal;
+      max-width: 28rem;
+    }
     .mono { font-family: var(--mono); }
+    .num { font-family: var(--mono); white-space: nowrap; }
+    .id {
+      font-family: var(--mono);
+      white-space: nowrap;
+    }
     .card-list { display: none; flex-direction: column; gap: 0.55rem; margin-top: 0.5rem; }
     .row-card {
       border: 1px solid var(--line);
@@ -253,7 +274,12 @@
       font-size: 0.78rem;
     }
     .kv dt { color: var(--muted); text-transform: uppercase; letter-spacing: 0.04em; font-size: 0.65rem; }
-    .kv dd { margin: 0; font-family: var(--mono); overflow-wrap: anywhere; }
+    .kv dd {
+      margin: 0;
+      font-family: var(--mono);
+      overflow-wrap: break-word;
+      word-break: normal;
+    }
     .chart-wrap {
       position: relative;
       height: 140px;
@@ -343,7 +369,7 @@
         <a href="#orders">Orders</a>
       </div>
       <div class="disclaimer-pill">
-        PAPER MODE / analysis only: not financial advice. Live trading stays locked.
+        PAPER MODE / analysis only, not financial advice. Live trading stays locked.
       </div>
     </nav>
     <div class="content">
@@ -444,7 +470,7 @@
           </div>
         </section>
 
-        <section class="tile span-6" id="helper">
+        <section class="tile span-12" id="helper">
           <div class="row-head">
             <div class="label">Trade Helper Setups</div>
             <button type="button" id="refresh-setups">Refresh</button>
@@ -454,14 +480,14 @@
             <table class="data">
               <thead>
                 <tr>
-                  <th style="width:12%">Venue</th>
-                  <th style="width:28%">Market</th>
-                  <th style="width:8%">Dir</th>
-                  <th style="width:10%">Entry</th>
-                  <th style="width:10%">Exit</th>
-                  <th style="width:10%">Stop</th>
-                  <th style="width:12%">Size</th>
-                  <th style="width:10%">R:R</th>
+                  <th>Venue</th>
+                  <th>Market</th>
+                  <th>Dir</th>
+                  <th>Entry</th>
+                  <th>Exit</th>
+                  <th>Stop</th>
+                  <th>Size</th>
+                  <th>R:R</th>
                 </tr>
               </thead>
               <tbody id="helper-rows"></tbody>
@@ -470,18 +496,18 @@
           </div>
         </section>
 
-        <section class="tile span-6" id="intel">
+        <section class="tile span-12" id="intel">
           <div class="label">Live Prediction Intel</div>
           <div id="intel-meta" class="hint" style="margin-top:0.45rem">Loading...</div>
           <div class="table-wrap">
             <table class="data">
               <thead>
                 <tr>
-                  <th style="width:14%">Venue</th>
-                  <th style="width:46%">Market</th>
-                  <th style="width:14%">Yes</th>
-                  <th style="width:14%">Delta</th>
-                  <th style="width:12%">Cat</th>
+                  <th>Venue</th>
+                  <th>Market</th>
+                  <th>Yes</th>
+                  <th>Delta</th>
+                  <th>Cat</th>
                 </tr>
               </thead>
               <tbody id="intel-rows"></tbody>
@@ -507,18 +533,18 @@
           </div>
         </section>
 
-        <section class="tile span-6" id="positions">
+        <section class="tile span-12" id="positions">
           <div class="label">Open Positions</div>
           <div class="table-wrap">
             <table class="data">
               <thead>
                 <tr>
-                  <th style="width:14%">Venue</th>
-                  <th style="width:34%">Market</th>
-                  <th style="width:10%">Out</th>
-                  <th style="width:14%">Qty</th>
-                  <th style="width:14%">Avg</th>
-                  <th style="width:14%">MV</th>
+                  <th>Venue</th>
+                  <th>Market</th>
+                  <th>Out</th>
+                  <th>Qty</th>
+                  <th>Avg</th>
+                  <th>MV</th>
                 </tr>
               </thead>
               <tbody id="positions-rows"></tbody>
@@ -527,18 +553,18 @@
           </div>
         </section>
 
-        <section class="tile span-6" id="orders">
+        <section class="tile span-12" id="orders">
           <div class="label">Recent Orders / Fills</div>
           <div class="table-wrap">
             <table class="data">
               <thead>
                 <tr>
-                  <th style="width:18%">Strategy</th>
-                  <th style="width:28%">Market</th>
-                  <th style="width:10%">Side</th>
-                  <th style="width:12%">Qty</th>
-                  <th style="width:12%">State</th>
-                  <th style="width:20%">Rationale</th>
+                  <th>Strategy</th>
+                  <th>Market</th>
+                  <th>Side</th>
+                  <th>Qty</th>
+                  <th>State</th>
+                  <th>Rationale</th>
                 </tr>
               </thead>
               <tbody id="intents-rows"></tbody>
@@ -558,7 +584,7 @@
         <a href="/positions">/positions</a> ·
         <a href="/intents">/intents</a> ·
         <a href="/admin/commander">/admin/commander</a>
-        <div>Paper mode analysis: not financial advice.</div>
+        <div>Paper mode analysis, not financial advice.</div>
       </div>
     </div>
   </div>
@@ -697,14 +723,14 @@
       rows.innerHTML = setups.map(s => {
         const title = s.thesis || s.question || s.title || "";
         return `<tr>
-          <td>${esc(s.venue)}</td>
+          <td class="id">${esc(s.venue)}</td>
           <td>${marketCell(title, s.symbol)}</td>
-          <td>${esc(s.direction)}</td>
-          <td class="mono">${esc(price(s.entry))}</td>
-          <td class="mono">${esc(price(s.target_exit))}</td>
-          <td class="mono">${esc(price(s.stop_loss))}</td>
-          <td class="mono">${money(s.position_size_usd)}</td>
-          <td>${esc(ratio(s.risk_reward_ratio))}</td>
+          <td class="num">${esc(s.direction)}</td>
+          <td class="num">${esc(price(s.entry))}</td>
+          <td class="num">${esc(price(s.target_exit))}</td>
+          <td class="num">${esc(price(s.stop_loss))}</td>
+          <td class="num">${money(s.position_size_usd)}</td>
+          <td class="num">${esc(ratio(s.risk_reward_ratio))}</td>
         </tr>`;
       }).join("");
       cards.innerHTML = setups.map(s => {
@@ -791,19 +817,21 @@
       if (status.ledger_source_label) {
         const agent = status.agent_state_loaded_from;
         let line = status.ledger_source_label;
+        // Only show agent fragment when a real bundle is configured.
         if (agent && agent !== "defaults") {
           line += " · agent: " + agent;
           if (status.agent_state_stale && !status.ledger_fresh) line += " (stale)";
-        } else if (agent === "defaults") {
-          line += " · agent: defaults";
         }
         return line;
       }
       const src = status.runtime_state_source || "defaults";
       const fresh = ["worker_state", "equity_snapshot", "positions", "seed"].includes(src);
       let line = "source: " + src;
-      if (status.agent_state_loaded_from) line += " · agent: " + status.agent_state_loaded_from;
-      if (status.agent_state_stale && !fresh) line += " (stale)";
+      const agent = status.agent_state_loaded_from;
+      if (agent && agent !== "defaults") {
+        line += " · agent: " + agent;
+        if (status.agent_state_stale && !fresh) line += " (stale)";
+      }
       return line;
     }
 
@@ -864,11 +892,11 @@
           const slug = m.symbol_or_slug || m.slug || m.ticker || "";
           const title = m.question || m.title || "";
           return `<tr>
-            <td>${esc(m.venue)}</td>
+            <td class="id">${esc(m.venue)}</td>
             <td>${marketCell(title, slug)}</td>
-            <td class="mono">${esc(price(m.yes_price))}</td>
-            <td class="${Number(m.delta_prob) > 0 ? "ok" : (Number(m.delta_prob) < 0 ? "bad" : "")}">${esc(price(m.delta_prob))}</td>
-            <td>${esc(m.category || "-")}</td>
+            <td class="num">${esc(price(m.yes_price))}</td>
+            <td class="num ${Number(m.delta_prob) > 0 ? "ok" : (Number(m.delta_prob) < 0 ? "bad" : "")}">${esc(price(m.delta_prob))}</td>
+            <td class="id">${esc(m.category || "-")}</td>
           </tr>`;
         }).join("");
         intelCards.innerHTML = movers.map(m => {
@@ -904,14 +932,14 @@
           const fills = Number(s.fills_total || 0);
           const pct = Math.min(100, Math.round(((ticks / minTicks) * 50) + ((fills / minFills) * 50)));
           return `<tr>
-            <td>${esc(s.strategy)}</td>
-            <td>${esc(s.ticks_completed)} / ${minTicks}</td>
-            <td>${esc(s.fills_total)} / ${minFills}</td>
-            <td class="mono">${money(s.expectancy_usd)}</td>
-            <td>${esc(price(s.max_drawdown_pct))}</td>
+            <td class="id">${esc(s.strategy)}</td>
+            <td class="num">${esc(s.ticks_completed)} / ${minTicks}</td>
+            <td class="num">${esc(s.fills_total)} / ${minFills}</td>
+            <td class="num">${money(s.expectancy_usd)}</td>
+            <td class="num">${esc(price(s.max_drawdown_pct))}</td>
             <td class="${s.ready_for_live ? "ok" : "warn"}">${s.ready_for_live}</td>
             <td><div class="progress"><i style="width:${pct}%"></i></div></td>
-            <td class="hint">${esc((s.blockers || []).join("; ") || "-")}</td>
+            <td class="thesis">${esc((s.blockers || []).join("; ") || "-")}</td>
           </tr>`;
         }).join("");
         readinessCards.innerHTML = readiness.strategies.map(s => {
@@ -939,12 +967,12 @@
       } else {
         posRows.innerHTML = pos.map(p => `
           <tr>
-            <td>${esc(p.venue)}</td>
+            <td class="id">${esc(p.venue)}</td>
             <td>${marketCell(p.question || p.title || p.thesis, p.symbol)}</td>
-            <td>${esc(p.outcome || "-")}</td>
-            <td class="mono">${esc(qty(p.quantity))}</td>
-            <td class="mono">${esc(price(p.avg_cost))}</td>
-            <td class="mono">${money(p.market_value)}</td>
+            <td class="num">${esc(p.outcome || "-")}</td>
+            <td class="num">${esc(qty(p.quantity))}</td>
+            <td class="num">${esc(price(p.avg_cost))}</td>
+            <td class="num">${money(p.market_value)}</td>
           </tr>`).join("");
         posCards.innerHTML = pos.map(p => kvCard(
           esc(humanTitle(p.question || p.title || p.thesis, p.symbol).slice(0, 80)),
@@ -968,12 +996,12 @@
       } else {
         intentRows.innerHTML = rows.map(i => `
           <tr>
-            <td>${esc(i.strategy_id)}</td>
+            <td class="id">${esc(i.strategy_id)}</td>
             <td>${marketCell(i.question || i.title || i.thesis, i.symbol)}</td>
-            <td>${esc(i.side)}</td>
-            <td class="mono">${esc(qty(i.quantity))}</td>
-            <td>${esc(i.state)}</td>
-            <td class="thesis">${esc((i.rationale || i.reject_reason || "-").toString().slice(0, 80))}</td>
+            <td class="num">${esc(i.side)}</td>
+            <td class="num">${esc(qty(i.quantity))}</td>
+            <td class="id">${esc(i.state)}</td>
+            <td class="thesis">${esc((i.rationale || i.reject_reason || "-").toString().slice(0, 120))}</td>
           </tr>`).join("");
         intentCards.innerHTML = rows.map(i => kvCard(
           esc(humanTitle(i.question || i.title || i.thesis, i.symbol).slice(0, 80)),

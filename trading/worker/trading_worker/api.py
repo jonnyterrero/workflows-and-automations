@@ -138,7 +138,7 @@ def create_app(state: WorkerState, worker: AutonomousWorker | None = None) -> Fa
             "ledger_source_label": source_label,
             "ledger_fresh": ledger_fresh,
             "overlap_exposure": dict(state.overlap_exposure),
-            "disclaimer": "PAPER MODE / analysis only: not financial advice.",
+            "disclaimer": "PAPER MODE / analysis only, not financial advice.",
         }
 
     @app.get("/positions")
@@ -579,7 +579,7 @@ def create_app(state: WorkerState, worker: AutonomousWorker | None = None) -> Fa
             "equity": equity_body,
             "feed_health": status_body.get("feed_health") or {},
             "audit": audit,
-            "disclaimer": "PAPER MODE / analysis only: not financial advice.",
+            "disclaimer": "PAPER MODE / analysis only, not financial advice.",
         }
 
     @app.get("/favicon.ico")

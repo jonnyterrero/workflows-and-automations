@@ -58,7 +58,12 @@ class Stage0KalshiStrategy:
         self.fee_bps = fee_bps
         self.max_intents_per_tick = max_intents_per_tick
         self.equity_pct = equity_pct
+        self._live_symbols: list[str] = []
         self._ticks = 0
+
+    def apply_live_intel(self, symbols: list[str] | None) -> None:
+        """Prefer real Kalshi open tickers when Intel Engine supplies them."""
+        self._live_symbols = [s.strip() for s in (symbols or []) if s and s.strip()]
 
     async def on_tick(
         self,
@@ -77,12 +82,25 @@ class Stage0KalshiStrategy:
                 break
         return intents
 
-    async def _collect_quotes(self, adapter: VenueAdapter) -> list[VenueQuote]:
-        quotes: list[VenueQuote] = []
-        # Prefer configured symbols; PaperAdapter always has KXETHD-DEMO.
+    def _resolve_candidates(self, adapter: VenueAdapter) -> list[str]:
+        """Use live intel tickers when feeds are on; else paper demo placeholders."""
+        live_on = (os.getenv("LIVE_FEEDS_ENABLED") or "").strip().lower() in (
+            "1",
+            "true",
+            "yes",
+            "on",
+        )
+        using_defaults = set(self.symbols) == set(DEFAULT_PAPER_MARKETS) or not self.symbols
+        if live_on and self._live_symbols and using_defaults:
+            return list(self._live_symbols)
         candidates = list(self.symbols)
         if isinstance(adapter, PaperAdapter) and not candidates:
             candidates = list(DEFAULT_PAPER_MARKETS)
+        return candidates
+
+    async def _collect_quotes(self, adapter: VenueAdapter) -> list[VenueQuote]:
+        quotes: list[VenueQuote] = []
+        candidates = self._resolve_candidates(adapter)
 
         if isinstance(adapter, KalshiAdapter) and not candidates:
             markets = await self._scan_kalshi_markets(adapter)

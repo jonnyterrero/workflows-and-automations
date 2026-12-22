@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import secrets
 from contextlib import suppress
+from datetime import UTC, datetime
 from decimal import Decimal
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -253,6 +254,101 @@ def create_app(state: WorkerState, worker: AutonomousWorker | None = None) -> Fa
             "path": str(worker.journal.path) if worker.journal.path else None,
             "enabled": worker.journal.enabled,
             "count": len(records),
+        }
+
+    @app.get("/intel")
+    async def intel(
+        limit: int = Query(50, ge=1, le=100),
+        movers: int = Query(10, ge=1, le=50),
+    ) -> dict[str, Any]:
+        """Latest Polymarket + Kalshi snapshots, probability movers, Trade Helpers."""
+        empty = {
+            "enabled": False,
+            "snapshots": [],
+            "polymarket": [],
+            "kalshi": [],
+            "movers": [],
+            "signals": [],
+            "errors": [],
+            "batch_id": None,
+            "captured_at": None,
+        }
+        if worker is None:
+            return {**empty, "errors": ["worker not attached"]}
+
+        live_on = bool(
+            worker.feeds.enabled
+            if worker.feeds is not None
+            else worker.settings.live_feeds_enabled
+        )
+        snapshots = await worker.ledger.list_latest_intel_snapshots(limit=limit)
+        mover_rows = await worker.ledger.list_intel_movers(limit=movers)
+        signals: list[dict[str, Any]] = []
+        errors = list(state.intel_errors)
+        if worker.intel is not None and worker.intel.last_result is not None:
+            signals = [s.to_dict() for s in worker.intel.last_result.signals]
+            errors = list(worker.intel.last_result.errors) or errors
+        elif snapshots:
+            # Reconstruct helpers from stored snapshots when in-memory result is cold.
+            from trading_worker.intel import (
+                MarketIntelRecord,
+                generate_trade_helpers,
+            )
+
+            records: list[MarketIntelRecord] = []
+            for row in snapshots:
+                try:
+                    records.append(
+                        MarketIntelRecord(
+                            venue=str(row["venue"]),
+                            market_id=str(row["market_id"]),
+                            slug=row.get("slug"),
+                            ticker=row.get("ticker"),
+                            question=str(row.get("question") or ""),
+                            category=str(row.get("category") or "other"),
+                            yes_price=Decimal(str(row["yes_price"])),
+                            no_price=Decimal(str(row["no_price"])),
+                            spread=Decimal(str(row.get("spread") or 0)),
+                            volume_24h=(
+                                Decimal(str(row["volume_24h"]))
+                                if row.get("volume_24h") is not None
+                                else None
+                            ),
+                            liquidity=(
+                                Decimal(str(row["liquidity"]))
+                                if row.get("liquidity") is not None
+                                else None
+                            ),
+                            captured_at=datetime.fromisoformat(
+                                str(row["captured_at"]).replace("Z", "+00:00")
+                            )
+                            if row.get("captured_at")
+                            else datetime.now(UTC),
+                            delta_prob=(
+                                Decimal(str(row["delta_prob"]))
+                                if row.get("delta_prob") is not None
+                                else None
+                            ),
+                        )
+                    )
+                except Exception:
+                    continue
+            signals = [s.to_dict() for s in generate_trade_helpers(records)]
+
+        return {
+            "enabled": live_on,
+            "batch_id": state.intel_last_batch_id
+            or (snapshots[0].get("batch_id") if snapshots else None),
+            "captured_at": state.intel_captured_at
+            or (snapshots[0].get("captured_at") if snapshots else None),
+            "snapshot_count": state.intel_snapshot_count or len(snapshots),
+            "signal_count": state.intel_signal_count or len(signals),
+            "snapshots": snapshots,
+            "polymarket": [s for s in snapshots if s.get("venue") == "polymarket"],
+            "kalshi": [s for s in snapshots if s.get("venue") == "kalshi"],
+            "movers": mover_rows,
+            "signals": signals,
+            "errors": errors,
         }
 
     @app.post("/admin/reset-kill-switch")

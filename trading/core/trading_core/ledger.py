@@ -233,6 +233,33 @@ class KillSwitchStateRow(Base):
     reset_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
 
+class IntelSnapshotRow(Base):
+    """Polymarket / Kalshi intel snapshots (SQLite + Neon Postgres compatible)."""
+
+    __tablename__ = "intel_snapshots"
+    __table_args__ = (
+        Index("ix_intel_snapshots_captured_at", "captured_at"),
+        Index("ix_intel_snapshots_venue_market", "venue", "market_id"),
+        Index("ix_intel_snapshots_batch", "batch_id"),
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True, autoincrement=True)
+    batch_id: Mapped[str] = mapped_column(String(36), nullable=False)
+    venue: Mapped[str] = mapped_column(String(32), nullable=False)
+    market_id: Mapped[str] = mapped_column(String(128), nullable=False)
+    slug: Mapped[str | None] = mapped_column(String(256), nullable=True)
+    ticker: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    question: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    category: Mapped[str] = mapped_column(String(32), nullable=False, default="other")
+    yes_price: Mapped[Decimal] = mapped_column(Numeric(24, 10), nullable=False)
+    no_price: Mapped[Decimal] = mapped_column(Numeric(24, 10), nullable=False)
+    spread: Mapped[Decimal] = mapped_column(Numeric(24, 10), nullable=False, default=0)
+    volume_24h: Mapped[Decimal | None] = mapped_column(Numeric(24, 10), nullable=True)
+    liquidity: Mapped[Decimal | None] = mapped_column(Numeric(24, 10), nullable=True)
+    delta_prob: Mapped[Decimal | None] = mapped_column(Numeric(24, 10), nullable=True)
+    captured_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+
+
 def _json_dumps(data: dict[str, Any] | None) -> str | None:
     if not data:
         return None
@@ -655,6 +682,159 @@ class Ledger:
             rows = (await session.execute(stmt)).scalars().all()
             return [_row_to_position(r) for r in rows]
 
+    async def save_intel_snapshots(
+        self,
+        batch_id: str,
+        records: list[Any],
+    ) -> int:
+        """Persist a batch of intel market records. Returns rows inserted."""
+        if not records:
+            return 0
+        async with self._session_factory() as session:
+            for rec in records:
+                if isinstance(rec, dict):
+                    venue = str(rec.get("venue") or "")
+                    market_id = str(rec.get("market_id") or "")
+                    slug = rec.get("slug")
+                    ticker = rec.get("ticker")
+                    question = str(rec.get("question") or "")
+                    category = str(rec.get("category") or "other")
+                    yes_price = Decimal(str(rec["yes_price"]))
+                    no_price = Decimal(str(rec["no_price"]))
+                    spread = Decimal(str(rec.get("spread") or 0))
+                    volume_24h = (
+                        Decimal(str(rec["volume_24h"]))
+                        if rec.get("volume_24h") is not None
+                        else None
+                    )
+                    liquidity = (
+                        Decimal(str(rec["liquidity"]))
+                        if rec.get("liquidity") is not None
+                        else None
+                    )
+                    delta_prob = (
+                        Decimal(str(rec["delta_prob"]))
+                        if rec.get("delta_prob") is not None
+                        else None
+                    )
+                    captured_at = rec.get("captured_at") or datetime.now(UTC)
+                    if isinstance(captured_at, str):
+                        captured_at = datetime.fromisoformat(
+                            captured_at.replace("Z", "+00:00")
+                        )
+                else:
+                    venue = str(rec.venue)
+                    market_id = str(rec.market_id)
+                    slug = getattr(rec, "slug", None)
+                    ticker = getattr(rec, "ticker", None)
+                    question = str(getattr(rec, "question", "") or "")
+                    category = str(getattr(rec, "category", "other") or "other")
+                    yes_price = Decimal(str(rec.yes_price))
+                    no_price = Decimal(str(rec.no_price))
+                    spread = Decimal(str(getattr(rec, "spread", 0) or 0))
+                    volume_24h = (
+                        Decimal(str(rec.volume_24h))
+                        if getattr(rec, "volume_24h", None) is not None
+                        else None
+                    )
+                    liquidity = (
+                        Decimal(str(rec.liquidity))
+                        if getattr(rec, "liquidity", None) is not None
+                        else None
+                    )
+                    delta_prob = (
+                        Decimal(str(rec.delta_prob))
+                        if getattr(rec, "delta_prob", None) is not None
+                        else None
+                    )
+                    captured_at = getattr(rec, "captured_at", None) or datetime.now(UTC)
+
+                session.add(
+                    IntelSnapshotRow(
+                        batch_id=batch_id,
+                        venue=venue,
+                        market_id=market_id,
+                        slug=str(slug) if slug else None,
+                        ticker=str(ticker).upper() if ticker else None,
+                        question=question,
+                        category=category,
+                        yes_price=yes_price,
+                        no_price=no_price,
+                        spread=spread,
+                        volume_24h=volume_24h,
+                        liquidity=liquidity,
+                        delta_prob=delta_prob,
+                        captured_at=captured_at,
+                    )
+                )
+            await session.commit()
+        return len(records)
+
+    async def get_latest_intel_yes_prices(self) -> dict[tuple[str, str], Decimal]:
+        """Map (venue, market_id|slug|ticker) → yes_price from the newest batch."""
+        async with self._session_factory() as session:
+            latest_batch = (
+                await session.execute(
+                    select(IntelSnapshotRow.batch_id)
+                    .order_by(IntelSnapshotRow.captured_at.desc())
+                    .limit(1)
+                )
+            ).scalar_one_or_none()
+            if latest_batch is None:
+                return {}
+            rows = (
+                await session.execute(
+                    select(IntelSnapshotRow).where(
+                        IntelSnapshotRow.batch_id == latest_batch
+                    )
+                )
+            ).scalars().all()
+            out: dict[tuple[str, str], Decimal] = {}
+            for row in rows:
+                price = Decimal(row.yes_price)
+                out[(row.venue, row.market_id)] = price
+                if row.slug:
+                    out[(row.venue, row.slug)] = price
+                if row.ticker:
+                    out[(row.venue, row.ticker.upper())] = price
+            return out
+
+    async def list_latest_intel_snapshots(
+        self,
+        *,
+        venue: str | None = None,
+        limit: int = 50,
+    ) -> list[dict[str, Any]]:
+        """Return the newest batch of intel snapshots (optionally venue-filtered)."""
+        async with self._session_factory() as session:
+            latest_batch = (
+                await session.execute(
+                    select(IntelSnapshotRow.batch_id)
+                    .order_by(IntelSnapshotRow.captured_at.desc())
+                    .limit(1)
+                )
+            ).scalar_one_or_none()
+            if latest_batch is None:
+                return []
+            stmt = select(IntelSnapshotRow).where(
+                IntelSnapshotRow.batch_id == latest_batch
+            )
+            if venue:
+                stmt = stmt.where(IntelSnapshotRow.venue == venue)
+            stmt = stmt.order_by(
+                IntelSnapshotRow.liquidity.desc().nullslast(),
+                IntelSnapshotRow.volume_24h.desc().nullslast(),
+            ).limit(limit)
+            rows = (await session.execute(stmt)).scalars().all()
+            return [_intel_row_to_dict(r) for r in rows]
+
+    async def list_intel_movers(self, *, limit: int = 10) -> list[dict[str, Any]]:
+        """Top absolute probability movers from the latest batch."""
+        rows = await self.list_latest_intel_snapshots(limit=200)
+        movers = [r for r in rows if r.get("delta_prob") is not None]
+        movers.sort(key=lambda r: abs(Decimal(str(r["delta_prob"]))), reverse=True)
+        return movers[:limit]
+
     async def graduation_progress(
         self,
         strategy_ids: list[str],
@@ -703,6 +883,28 @@ def _row_to_position(row: PositionRow) -> Position:
         updated_at=row.updated_at,
         metadata=_json_loads(row.metadata_json),
     )
+
+
+def _intel_row_to_dict(row: IntelSnapshotRow) -> dict[str, Any]:
+    symbol = row.ticker or row.slug or row.market_id
+    return {
+        "id": row.id,
+        "batch_id": row.batch_id,
+        "venue": row.venue,
+        "market_id": row.market_id,
+        "slug": row.slug,
+        "ticker": row.ticker,
+        "symbol_or_slug": symbol,
+        "question": row.question,
+        "category": row.category,
+        "yes_price": str(row.yes_price),
+        "no_price": str(row.no_price),
+        "spread": str(row.spread),
+        "volume_24h": str(row.volume_24h) if row.volume_24h is not None else None,
+        "liquidity": str(row.liquidity) if row.liquidity is not None else None,
+        "delta_prob": str(row.delta_prob) if row.delta_prob is not None else None,
+        "captured_at": row.captured_at.isoformat() if row.captured_at else None,
+    }
 
 
 def _row_to_intent(row: OrderIntentRow) -> OrderIntent:

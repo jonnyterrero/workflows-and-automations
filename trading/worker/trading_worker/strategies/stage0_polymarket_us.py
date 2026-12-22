@@ -84,7 +84,12 @@ class Stage0PolymarketUSStrategy:
                 left, right = chunk.split(":", 1)
                 pairs.append((left.strip(), right.strip()))
             self.cross_venue_pairs = pairs
+        self._live_symbols: list[str] = []
         self._ticks = 0
+
+    def apply_live_intel(self, symbols: list[str] | None) -> None:
+        """Prefer real Gamma liquid slugs when Intel Engine supplies them."""
+        self._live_symbols = [s.strip() for s in (symbols or []) if s and s.strip()]
 
     async def on_tick(
         self,
@@ -116,11 +121,20 @@ class Stage0PolymarketUSStrategy:
 
         return intents
 
-    async def _collect_quotes(self, adapter: VenueAdapter) -> list[VenueQuote]:
-        quotes: list[VenueQuote] = []
+    def _resolve_candidates(self, adapter: VenueAdapter) -> list[str]:
+        """Use live intel slugs when feeds are on; else paper demo placeholders."""
+        live_on = _truthy(os.getenv("LIVE_FEEDS_ENABLED", "false"))
+        using_defaults = set(self.symbols) == set(DEFAULT_PAPER_MARKETS) or not self.symbols
+        if live_on and self._live_symbols and using_defaults:
+            return list(self._live_symbols)
         candidates = list(self.symbols)
         if isinstance(adapter, PaperAdapter) and not candidates:
             candidates = list(DEFAULT_PAPER_MARKETS)
+        return candidates
+
+    async def _collect_quotes(self, adapter: VenueAdapter) -> list[VenueQuote]:
+        quotes: list[VenueQuote] = []
+        candidates = self._resolve_candidates(adapter)
 
         for symbol in candidates:
             try:

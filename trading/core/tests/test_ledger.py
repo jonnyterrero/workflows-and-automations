@@ -122,3 +122,60 @@ async def test_strategy_run_lifecycle(ledger: Ledger) -> None:
         fills_count=1,
     )
     assert run_id >= 1
+
+
+@pytest.mark.asyncio
+async def test_worker_state_and_trade_setups(ledger: Ledger) -> None:
+    assert await ledger.get_worker_state() is None
+    await ledger.upsert_worker_state(
+        cash_usd=Decimal("900"),
+        equity_usd=Decimal("950"),
+        realized_pnl_usd=Decimal("-10"),
+        unrealized_pnl_usd=Decimal("5"),
+        peak_equity_usd=Decimal("1000"),
+        drawdown_pct=Decimal("5"),
+        loops_completed=42,
+        kill_switch_active=False,
+        kill_switch_reason=None,
+        mode=ExecutionMode.PAPER,
+    )
+    ws = await ledger.get_worker_state()
+    assert ws is not None
+    assert ws["loops_completed"] == 42
+    assert ws["cash_usd"] == Decimal("900")
+
+    await ledger.save_trade_setups(
+        [
+            {
+                "setup_id": "setup-1",
+                "venue": "okx_us",
+                "symbol": "BTC-USD",
+                "direction": "BUY",
+                "thesis": "test",
+                "entry": "100",
+                "target_exit": "110",
+                "stop_loss": "95",
+                "position_size_usd": "50",
+                "risk_reward_ratio": "2",
+                "confidence": "0.6",
+                "catalysts": ["intel:kalshi:FOO"],
+                "risk_note": "paper only",
+            }
+        ],
+        batch_id="b1",
+    )
+    setups = await ledger.list_latest_trade_setups()
+    assert len(setups) == 1
+    assert setups[0]["symbol"] == "BTC-USD"
+    assert setups[0]["catalysts"] == ["intel:kalshi:FOO"]
+
+    readiness = await ledger.strategy_readiness(
+        ["stage0_demo"],
+        mode=ExecutionMode.PAPER,
+        loops_completed=42,
+        kill_switch_active=False,
+        min_ticks=50,
+        min_fills=10,
+    )
+    assert readiness[0]["ready_for_live"] is False
+    assert any("ticks" in b for b in readiness[0]["blockers"])

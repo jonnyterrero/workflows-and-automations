@@ -32,6 +32,7 @@ from trading_worker.strategies.stage0_okx_crypto import Stage0OkxCryptoStrategy
 from trading_worker.strategies.stage0_polymarket_us import Stage0PolymarketUSStrategy
 from trading_worker.strategies.stage0_public_rebalance import Stage0PublicRebalanceStrategy
 from trading_worker.strategy import Strategy
+from trading_worker.trade_helper import TradeHelperEngine
 
 logger = logging.getLogger("trading_worker")
 
@@ -48,6 +49,9 @@ class WorkerState:
         self.equity_usd: Decimal = Decimal(0)
         self.cash_usd: Decimal = Decimal(0)
         self.daily_pnl_usd: Decimal = Decimal(0)
+        self.realized_pnl_usd: Decimal = Decimal(0)
+        self.unrealized_pnl_usd: Decimal = Decimal(0)
+        self.peak_equity_usd: Decimal = Decimal(0)
         self.drawdown_pct: Decimal = Decimal(0)
         self.loops_completed: int = 0
         self.last_error: str | None = None
@@ -74,6 +78,7 @@ class WorkerState:
         self.intel_signal_count: int = 0
         self.intel_snapshot_count: int = 0
         self.intel_captured_at: str | None = None
+        self.platform_mode: str = "autonomous"  # autonomous | trade_helper | dual
 
 
 class AutonomousWorker:
@@ -92,6 +97,7 @@ class AutonomousWorker:
         journal: TradingJournal | None = None,
         feeds: LiveMarketFeeds | None = None,
         intel: IntelEngine | None = None,
+        trade_helper: TradeHelperEngine | None = None,
     ) -> None:
         self.settings = settings or PlatformSettings()
         self.ledger = ledger or Ledger(self.settings.database_url)
@@ -118,12 +124,18 @@ class AutonomousWorker:
         self.alerts = alerts or AlertNotifier(
             self.settings.alert_webhook_url or None,
         )
+        self.trade_helper = trade_helper or TradeHelperEngine(
+            risk=self.risk,
+            feeds=self.feeds,
+            intel=self.intel,
+        )
         self._stop = asyncio.Event()
         # Serialize Risk → Ledger → Adapter so concurrent strategies cannot race
         # shared paper cash / SQLite unique keys.
         self._intent_lock = asyncio.Lock()
         self.state.mode = self.settings.execution_mode
         self.state.active_strategies = [s.id for s in self.strategies]
+        self.state.platform_mode = "dual"
         self._sync_venue_state()
         self._sync_agent_state_view()
 
@@ -202,29 +214,133 @@ class AutonomousWorker:
             self.state.active_strategies = [s.id for s in self.strategies]
         self._sync_venue_state()
 
-        # Seed paper equity snapshot if empty
-        portfolio = await self.ledger.get_portfolio(
-            self.settings.execution_mode,
-            fallback_equity=Decimal(0),
-        )
-        if portfolio.equity_usd <= 0 and self.settings.execution_mode == ExecutionMode.PAPER:
-            starting = self.settings.starting_paper_equity_usd
-            await self.ledger.record_equity_snapshot(
-                equity_usd=starting,
-                peak_equity_usd=starting,
-                cash_usd=starting,
-                daily_pnl_usd=Decimal(0),
-                mode=ExecutionMode.PAPER,
+        # Keep Trade Helper wired to the same risk/feeds/intel instances.
+        self.trade_helper.risk = self.risk
+        self.trade_helper.feeds = self.feeds
+        self.trade_helper.intel = self.intel
+
+        await self._hydrate_runtime_state()
+
+    async def _hydrate_runtime_state(self) -> None:
+        """Restore cash/equity/loops/positions from ledger on cold serverless boot.
+
+        Prefer ``worker_state`` singleton; fall back to ``equity_snapshots`` then
+        derived cash from persisted positions; finally paper starting cash.
+        """
+        mode = self.settings.execution_mode
+        starting = self.settings.starting_paper_equity_usd
+        positions = await self.ledger.list_positions(mode)
+        ws = await self.ledger.get_worker_state()
+        snap = await self.ledger.get_latest_equity_snapshot(mode)
+
+        cash = starting
+        equity = starting
+        peak = starting
+        daily_pnl = Decimal(0)
+        realized = Decimal(0)
+        unrealized = Decimal(0)
+        drawdown = Decimal(0)
+        loops = 0
+
+        if ws is not None:
+            cash = Decimal(ws["cash_usd"])
+            equity = Decimal(ws["equity_usd"])
+            peak = Decimal(ws["peak_equity_usd"]) or equity
+            realized = Decimal(ws["realized_pnl_usd"])
+            unrealized = Decimal(ws["unrealized_pnl_usd"])
+            drawdown = Decimal(ws["drawdown_pct"])
+            loops = int(ws["loops_completed"])
+            # Prefer worker_state kill-switch when present (also on kill_switch_state).
+            self.state.kill_switch_active = bool(ws["kill_switch_active"])
+            self.state.kill_switch_reason = ws.get("kill_switch_reason")
+            self.risk._kill_switch_active = self.state.kill_switch_active
+        elif snap is not None:
+            cash = Decimal(snap["cash_usd"])
+            equity = Decimal(snap["equity_usd"])
+            peak = Decimal(snap["peak_equity_usd"]) or equity
+            daily_pnl = Decimal(snap["daily_pnl_usd"])
+            if peak > 0:
+                drawdown = max(
+                    Decimal(0),
+                    (peak - equity) / peak * Decimal(100),
+                )
+        elif positions:
+            cash = await self.ledger.derive_paper_cash_from_positions(
+                mode,
+                starting_cash_usd=starting,
             )
-            self.state.equity_usd = starting
-            self.state.cash_usd = starting
+            mv = sum(
+                (
+                    (p.market_value if p.market_value is not None else p.quantity * p.avg_cost)
+                    for p in positions
+                ),
+                Decimal(0),
+            )
+            equity = cash + mv
+            peak = max(equity, starting)
+            unrealized = sum(
+                (p.unrealized_pnl or Decimal(0) for p in positions),
+                Decimal(0),
+            )
         else:
-            self.state.equity_usd = portfolio.equity_usd
-            paper = self.adapters_by_venue.get(Venue.PAPER)
-            if isinstance(paper, PaperAdapter):
-                self.state.cash_usd = paper.cash
-            elif isinstance(self.adapter, PaperAdapter):
-                self.state.cash_usd = self.adapter.cash
+            # Truly empty ledger: seed first equity snapshot for paper mode.
+            if mode == ExecutionMode.PAPER:
+                await self.ledger.record_equity_snapshot(
+                    equity_usd=starting,
+                    peak_equity_usd=starting,
+                    cash_usd=starting,
+                    daily_pnl_usd=Decimal(0),
+                    mode=ExecutionMode.PAPER,
+                )
+
+        paper = self.adapters_by_venue.get(Venue.PAPER)
+        if isinstance(paper, PaperAdapter):
+            paper.hydrate(cash_usd=cash, positions=positions)
+            equity = paper.equity()
+            peak = max(peak, equity)
+
+        self.state.cash_usd = cash
+        self.state.equity_usd = equity
+        self.state.peak_equity_usd = peak
+        self.state.daily_pnl_usd = daily_pnl
+        self.state.realized_pnl_usd = realized
+        self.state.unrealized_pnl_usd = unrealized
+        self.state.drawdown_pct = drawdown
+        self.state.loops_completed = loops
+
+        # Ensure worker_state exists after hydration so subsequent cold boots work.
+        await self._persist_worker_state()
+
+    async def _persist_worker_state(self) -> None:
+        """Write singleton worker_state for cold-start hydration."""
+        await self.ledger.upsert_worker_state(
+            cash_usd=self.state.cash_usd,
+            equity_usd=self.state.equity_usd,
+            realized_pnl_usd=self.state.realized_pnl_usd,
+            unrealized_pnl_usd=self.state.unrealized_pnl_usd,
+            peak_equity_usd=self.state.peak_equity_usd or self.state.equity_usd,
+            drawdown_pct=self.state.drawdown_pct,
+            loops_completed=self.state.loops_completed,
+            kill_switch_active=self.state.kill_switch_active,
+            kill_switch_reason=self.state.kill_switch_reason,
+            mode=self.settings.execution_mode,
+        )
+
+    async def refresh_trade_helper(self, *, force: bool = False) -> list[Any]:
+        """Generate Trade Helper setups; persist when live feeds are on."""
+        setups = await self.trade_helper.generate(
+            equity_usd=self.state.equity_usd or self.settings.starting_paper_equity_usd,
+            force=force,
+        )
+        live_on = bool(
+            self.feeds.enabled if self.feeds is not None else self.settings.live_feeds_enabled
+        )
+        if live_on and setups:
+            await self.ledger.save_trade_setups(
+                setups,
+                batch_id=self.trade_helper.last_batch_id,
+            )
+        return setups
 
     def _build_adapters(self) -> dict[Venue, VenueAdapter]:
         mode = self.settings.execution_mode
@@ -406,6 +522,7 @@ class AutonomousWorker:
                     await self.run_once()
                     self.state.loops_completed += 1
                     self.state.last_error = None
+                    await self._persist_worker_state()
                 except Exception as exc:
                     self.state.last_error = str(exc)
                     logger.exception("worker loop error")
@@ -528,6 +645,18 @@ class AutonomousWorker:
                 self.state.intel_errors = [str(exc)]
                 summary["intel"] = {"errors": [str(exc)]}
 
+            # Trade Helper setups (decision-support; never places orders).
+            try:
+                setups = await self.refresh_trade_helper(force=False)
+                summary["trade_helper"] = {
+                    "count": len(setups),
+                    "batch_id": self.trade_helper.last_batch_id,
+                    "errors": list(self.trade_helper.last_errors),
+                }
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("trade helper refresh failed: %s", exc)
+                summary["trade_helper"] = {"errors": [str(exc)]}
+
         # Run strategies concurrently; isolate failures per strategy.
         async def _run_strategy(strategy: Strategy) -> dict[str, Any]:
             run_id = await self.ledger.start_strategy_run(strategy.id, mode)
@@ -605,6 +734,7 @@ class AutonomousWorker:
             k: (str(v) if isinstance(v, Decimal) else v)
             for k, v in self.risk.overlap_summary(portfolio).items()
         }
+        await self._persist_worker_state()
         return summary
 
     async def _maybe_alert_graduation(self, strategy_id: str, prior_stats: StrategyStats) -> None:
@@ -827,9 +957,25 @@ class AutonomousWorker:
             if isinstance(paper, PaperAdapter)
             else portfolio.equity_usd
         )
+        unrealized = Decimal(0)
+        if isinstance(paper, PaperAdapter):
+            for pos in await paper.get_positions():
+                mv = pos.market_value
+                if mv is None:
+                    mv = pos.quantity * pos.avg_cost
+                unrealized += mv - (pos.quantity * pos.avg_cost)
+        peak = max(portfolio.peak_equity_usd, portfolio.equity_usd)
+        starting = self.settings.starting_paper_equity_usd
+        realized = portfolio.equity_usd - unrealized - starting
+        drawdown = Decimal(0)
+        if peak > 0:
+            drawdown = max(
+                Decimal(0),
+                (peak - portfolio.equity_usd) / peak * Decimal(100),
+            )
         await self.ledger.record_equity_snapshot(
             equity_usd=portfolio.equity_usd,
-            peak_equity_usd=portfolio.peak_equity_usd,
+            peak_equity_usd=peak,
             cash_usd=cash,
             daily_pnl_usd=portfolio.daily_pnl_usd,
             mode=self.settings.execution_mode,
@@ -837,6 +983,11 @@ class AutonomousWorker:
         self.state.equity_usd = portfolio.equity_usd
         self.state.cash_usd = cash
         self.state.daily_pnl_usd = portfolio.daily_pnl_usd
+        self.state.peak_equity_usd = peak
+        self.state.unrealized_pnl_usd = unrealized
+        self.state.realized_pnl_usd = realized
+        self.state.drawdown_pct = drawdown
+        self.state.kill_switch_active = self.risk.kill_switch_active
 
 
 async def _serve_api(worker: AutonomousWorker) -> None:

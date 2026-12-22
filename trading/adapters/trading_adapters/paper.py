@@ -145,6 +145,21 @@ class PaperAdapter(VenueAdapter):
     def set_quote(self, quote: VenueQuote) -> None:
         self._quotes[quote.symbol.upper()] = quote
 
+    def hydrate(
+        self,
+        *,
+        cash_usd: Decimal,
+        positions: list[Position] | None = None,
+    ) -> None:
+        """Restore in-memory cash/positions from a shared ledger after cold boot."""
+        self.cash = Decimal(cash_usd)
+        self._positions = {}
+        for pos in positions or []:
+            if pos.quantity == 0:
+                continue
+            key = f"{pos.symbol.upper()}:{pos.outcome.value if pos.outcome else ''}"
+            self._positions[key] = pos.model_copy(deep=True)
+
     async def get_quote(self, symbol: str) -> VenueQuote:
         key = symbol.upper()
         if self.feeds is not None and self.feeds.enabled:

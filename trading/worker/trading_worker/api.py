@@ -82,6 +82,7 @@ def create_app(state: WorkerState, worker: AutonomousWorker | None = None) -> Fa
         }
         return {
             "mode": state.mode.value,
+            "platform_mode": getattr(state, "platform_mode", "dual"),
             "active_strategies": state.active_strategies,
             "active_venues": venues,
             "venues": venue_status,
@@ -93,6 +94,9 @@ def create_app(state: WorkerState, worker: AutonomousWorker | None = None) -> Fa
             "equity_usd": str(state.equity_usd),
             "cash_usd": str(state.cash_usd),
             "daily_pnl_usd": str(state.daily_pnl_usd),
+            "realized_pnl_usd": str(getattr(state, "realized_pnl_usd", Decimal(0))),
+            "unrealized_pnl_usd": str(getattr(state, "unrealized_pnl_usd", Decimal(0))),
+            "peak_equity_usd": str(getattr(state, "peak_equity_usd", state.equity_usd)),
             "drawdown_pct": str(state.drawdown_pct),
             "loops_completed": state.loops_completed,
             "last_error": state.last_error,
@@ -256,6 +260,113 @@ def create_app(state: WorkerState, worker: AutonomousWorker | None = None) -> Fa
             "count": len(records),
         }
 
+    @app.get("/trade-helper")
+    async def trade_helper(
+        refresh: bool = Query(False),
+        limit: int = Query(20, ge=1, le=50),
+    ) -> dict[str, Any]:
+        """Latest Trade Helper setups (decision-support only — never places orders).
+
+        ``?refresh=true`` generates fresh setups on demand (cooldown-guarded).
+        """
+        empty: dict[str, Any] = {
+            "enabled": False,
+            "setups": [],
+            "batch_id": None,
+            "refreshed": False,
+            "cooldown_remaining_seconds": 0,
+            "errors": [],
+        }
+        if worker is None:
+            return {**empty, "errors": ["worker not attached"]}
+
+        live_on = bool(
+            worker.feeds.enabled
+            if worker.feeds is not None
+            else worker.settings.live_feeds_enabled
+        )
+        errors: list[str] = []
+        refreshed = False
+        setups: list[dict[str, Any]] = []
+
+        if refresh:
+            try:
+                remaining = worker.trade_helper.cooldown_remaining()
+                force = remaining <= 0 or not worker.trade_helper.last_setups
+                generated = await worker.refresh_trade_helper(force=force or remaining <= 0)
+                refreshed = True
+                setups = [s.to_dict() if hasattr(s, "to_dict") else s for s in generated]
+                errors.extend(worker.trade_helper.last_errors)
+            except Exception as exc:  # noqa: BLE001
+                errors.append(str(exc))
+
+        if not setups:
+            setups = await worker.ledger.list_latest_trade_setups(limit=limit)
+            if not setups and worker.trade_helper.last_setups:
+                setups = [s.to_dict() for s in worker.trade_helper.last_setups[:limit]]
+
+        return {
+            "enabled": live_on,
+            "setups": setups[:limit],
+            "batch_id": worker.trade_helper.last_batch_id
+            or (setups[0].get("batch_id") if setups else None),
+            "refreshed": refreshed,
+            "cooldown_remaining_seconds": round(
+                worker.trade_helper.cooldown_remaining(), 1
+            ),
+            "errors": errors or list(worker.trade_helper.last_errors),
+            "note": "Decision-support only. Never places orders. Leverage off.",
+        }
+
+    @app.get("/readiness")
+    async def readiness() -> dict[str, Any]:
+        """Stage 0 paper graduation readiness from Neon/SQLite ledger facts."""
+        if worker is None:
+            return {
+                "platform_ready": False,
+                "mode": state.mode.value,
+                "kill_switch_active": state.kill_switch_active,
+                "loops_completed": state.loops_completed,
+                "strategies": [],
+                "blockers": ["worker not attached"],
+            }
+        rows = await worker.ledger.strategy_readiness(
+            list(state.active_strategies) or [s.id for s in worker.strategies],
+            mode=worker.settings.execution_mode,
+            loops_completed=state.loops_completed,
+            kill_switch_active=state.kill_switch_active,
+            min_ticks=50,
+            min_fills=10,
+            max_drawdown_pct=Decimal("5"),
+            min_expectancy_usd=Decimal("0"),
+        )
+        platform_blockers: list[str] = []
+        if state.kill_switch_active:
+            platform_blockers.append("kill switch active")
+        if state.loops_completed < 50:
+            platform_blockers.append(
+                f"platform ticks {state.loops_completed} < 50"
+            )
+        any_ready = any(r.get("ready_for_live") for r in rows)
+        return {
+            "platform_ready": bool(any_ready) and not platform_blockers,
+            "mode": worker.settings.execution_mode.value,
+            "platform_mode": getattr(state, "platform_mode", "dual"),
+            "kill_switch_active": state.kill_switch_active,
+            "loops_completed": state.loops_completed,
+            "equity_usd": str(state.equity_usd),
+            "drawdown_pct": str(state.drawdown_pct),
+            "strategies": rows,
+            "blockers": platform_blockers,
+            "gates": {
+                "min_ticks": 50,
+                "min_fills": 10,
+                "max_drawdown_pct": "5",
+                "min_expectancy_usd": "0",
+                "kill_switch_clear": True,
+            },
+        }
+
     @app.get("/intel")
     async def intel(
         limit: int = Query(50, ge=1, le=100),
@@ -369,6 +480,7 @@ def create_app(state: WorkerState, worker: AutonomousWorker | None = None) -> Fa
             "operator reset via /admin/reset-kill-switch",
             kill_switch=False,
         )
+        await worker._persist_worker_state()
         return {"ok": True, "kill_switch_active": False}
 
     @app.post("/admin/kill-switch")
@@ -394,6 +506,7 @@ def create_app(state: WorkerState, worker: AutonomousWorker | None = None) -> Fa
             kill_switch=True,
         )
         await worker.alerts.circuit_breaker(reason)
+        await worker._persist_worker_state()
         return {"ok": True, "kill_switch_active": True, "reason": reason}
 
     return app

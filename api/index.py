@@ -114,6 +114,7 @@ async def run_cron_tick() -> dict[str, Any]:
         summary = await worker.run_once()
         worker.state.loops_completed += 1
         worker.state.last_error = None
+        await worker._persist_worker_state()
     except Exception as exc:  # noqa: BLE001 — surface any strategy/infra failure in JSON
         errors.append(str(exc))
         worker.state.last_error = str(exc)

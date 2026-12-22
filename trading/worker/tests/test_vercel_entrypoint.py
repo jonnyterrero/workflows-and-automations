@@ -69,7 +69,15 @@ async def test_dashboard_and_read_endpoints(vercel_env) -> None:
         assert portfolio.status_code == 200
         assert "live_feeds" in portfolio.json()
 
-        for path in ("/positions", "/intents", "/risk", "/journal", "/intel"):
+        for path in (
+            "/positions",
+            "/intents",
+            "/risk",
+            "/journal",
+            "/intel",
+            "/trade-helper",
+            "/readiness",
+        ):
             resp = await client.get(path)
             assert resp.status_code == 200, path
 
@@ -80,6 +88,13 @@ async def test_dashboard_and_read_endpoints(vercel_env) -> None:
         assert "signals" in ibody
         assert "movers" in ibody
         assert "Live Prediction Intel" in dash.text
+        assert "Trade Helper Setups" in dash.text
+        assert "Graduation Readiness" in dash.text
+
+        readiness = await client.get("/readiness")
+        assert "strategies" in readiness.json()
+        helper = await client.get("/trade-helper")
+        assert "setups" in helper.json()
 
 
 @pytest.mark.asyncio

@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>Trading Worker</title>
+  <title>Autonomous Trading Worker — Dual Mode</title>
   <style>
     :root {
       --bg: #0f1419;
@@ -15,6 +15,7 @@
       --bad: #f31260;
       --line: #2a3548;
       --accent: #6ea8fe;
+      --badge: #243044;
     }
     * { box-sizing: border-box; }
     body {
@@ -26,13 +27,29 @@
     }
     header {
       padding: 1.25rem 1rem 0.5rem;
-      max-width: 960px;
+      max-width: 1080px;
       margin: 0 auto;
+      display: flex;
+      flex-wrap: wrap;
+      align-items: baseline;
+      gap: 0.75rem 1rem;
+      justify-content: space-between;
     }
-    h1 { font-size: 1.35rem; margin: 0 0 0.25rem; letter-spacing: 0.02em; }
+    h1 { font-size: 1.35rem; margin: 0; letter-spacing: 0.02em; }
     .sub { color: var(--muted); font-size: 0.9rem; }
+    .badge {
+      display: inline-block;
+      padding: 0.2rem 0.65rem;
+      border-radius: 999px;
+      background: var(--badge);
+      border: 1px solid var(--line);
+      font-size: 0.75rem;
+      text-transform: uppercase;
+      letter-spacing: 0.06em;
+      color: var(--accent);
+    }
     main {
-      max-width: 960px;
+      max-width: 1080px;
       margin: 0 auto;
       padding: 0.75rem 1rem 2rem;
       display: grid;
@@ -40,7 +57,7 @@
     }
     .grid {
       display: grid;
-      grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+      grid-template-columns: repeat(auto-fit, minmax(140px, 1fr));
       gap: 0.75rem;
     }
     .card {
@@ -50,13 +67,13 @@
       padding: 0.9rem 1rem;
     }
     .label { color: var(--muted); font-size: 0.75rem; text-transform: uppercase; letter-spacing: 0.06em; }
-    .value { font-size: 1.25rem; font-weight: 650; margin-top: 0.35rem; word-break: break-word; }
+    .value { font-size: 1.2rem; font-weight: 650; margin-top: 0.35rem; word-break: break-word; }
     .ok { color: var(--ok); }
     .warn { color: var(--warn); }
     .bad { color: var(--bad); }
-    table { width: 100%; border-collapse: collapse; font-size: 0.9rem; }
-    th, td { text-align: left; padding: 0.45rem 0.35rem; border-bottom: 1px solid var(--line); }
-    th { color: var(--muted); font-weight: 600; font-size: 0.75rem; text-transform: uppercase; }
+    table { width: 100%; border-collapse: collapse; font-size: 0.88rem; }
+    th, td { text-align: left; padding: 0.45rem 0.35rem; border-bottom: 1px solid var(--line); vertical-align: top; }
+    th { color: var(--muted); font-weight: 600; font-size: 0.72rem; text-transform: uppercase; }
     .pill {
       display: inline-block;
       padding: 0.15rem 0.55rem;
@@ -65,8 +82,27 @@
       font-size: 0.8rem;
       margin: 0.15rem 0.2rem 0.15rem 0;
     }
-    .footer { color: var(--muted); font-size: 0.8rem; text-align: center; padding: 1rem; }
+    button {
+      background: var(--accent);
+      color: #0b1220;
+      border: none;
+      border-radius: 8px;
+      padding: 0.45rem 0.85rem;
+      font-weight: 650;
+      cursor: pointer;
+      font-size: 0.85rem;
+    }
+    button:disabled { opacity: 0.5; cursor: not-allowed; }
+    .row-head {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 0.5rem;
+    }
+    .footer { color: var(--muted); font-size: 0.8rem; text-align: center; padding: 1rem; line-height: 1.6; }
     a { color: var(--accent); }
+    .thesis { color: var(--muted); font-size: 0.82rem; margin-top: 0.2rem; }
     @media (max-width: 600px) {
       h1 { font-size: 1.15rem; }
       .value { font-size: 1.05rem; }
@@ -75,19 +111,37 @@
 </head>
 <body>
   <header>
-    <h1>Autonomous Trading Worker</h1>
-    <div class="sub">Stage 0 · Phase 4 agent-state + live feeds · refreshes every 15s</div>
+    <div>
+      <h1>Autonomous Trading Worker</h1>
+      <div class="sub">Autonomous + Trade Helper · Stage 0 paper · kalshi · okx_us · polymarket_us · public · refreshes every 15s</div>
+    </div>
+    <span class="badge" id="mode-badge">dual</span>
   </header>
   <main>
-    <section class="grid" id="kpi"></section>
-    <section class="card">
-      <div class="label">Venues</div>
-      <div id="venues" style="margin-top:0.6rem"></div>
+    <section>
+      <div class="label" style="margin-bottom:0.45rem">Account &amp; Ledger Summary</div>
+      <div class="grid" id="kpi"></div>
     </section>
+
     <section class="card">
-      <div class="label">Live feeds</div>
-      <div id="feeds" style="margin-top:0.6rem"></div>
+      <div class="row-head">
+        <div class="label">Trade Helper Setups</div>
+        <button type="button" id="refresh-setups">Refresh Setups</button>
+      </div>
+      <div id="helper-meta" class="sub" style="margin-top:0.45rem">Loading…</div>
+      <div style="overflow-x:auto;margin-top:0.65rem">
+        <table>
+          <thead>
+            <tr>
+              <th>Venue</th><th>Symbol</th><th>Dir</th><th>Entry</th>
+              <th>Target</th><th>Stop</th><th>Size</th><th>R:R</th><th>Conf</th>
+            </tr>
+          </thead>
+          <tbody id="helper-rows"></tbody>
+        </table>
+      </div>
     </section>
+
     <section class="card">
       <div class="label">Live Prediction Intel</div>
       <div id="intel" style="margin-top:0.6rem" class="sub">Loading…</div>
@@ -99,30 +153,38 @@
           <tbody id="intel-rows"></tbody>
         </table>
       </div>
-      <div class="label" style="margin-top:0.85rem">Trade Helpers</div>
-      <div id="intel-signals" style="margin-top:0.45rem" class="sub"></div>
     </section>
+
     <section class="card">
-      <div class="label">Agent-state portfolio &amp; overlap</div>
-      <div id="portfolio" style="margin-top:0.6rem" class="sub">Loading…</div>
-    </section>
-    <section class="card">
-      <div class="label">Active strategies</div>
-      <div id="strategies" style="margin-top:0.6rem"></div>
-    </section>
-    <section class="card">
-      <div class="label">Graduation progress (per venue)</div>
+      <div class="label">Graduation Readiness (Stage 0)</div>
+      <div id="readiness-meta" class="sub" style="margin-top:0.45rem">Loading…</div>
       <div style="overflow-x:auto;margin-top:0.5rem">
         <table>
           <thead>
-            <tr><th>Strategy</th><th>Venue</th><th>Trades</th><th>Expectancy</th><th>Ready</th></tr>
+            <tr>
+              <th>Strategy</th><th>Ticks</th><th>Fills</th><th>Expectancy</th>
+              <th>DD%</th><th>Ready</th><th>Blockers</th>
+            </tr>
           </thead>
-          <tbody id="grad"></tbody>
+          <tbody id="readiness-rows"></tbody>
         </table>
       </div>
     </section>
+
     <section class="card">
-      <div class="label">Recent intents</div>
+      <div class="label">Open Positions</div>
+      <div style="overflow-x:auto;margin-top:0.5rem">
+        <table>
+          <thead>
+            <tr><th>Venue</th><th>Symbol</th><th>Qty</th><th>Avg</th><th>MV</th></tr>
+          </thead>
+          <tbody id="positions"></tbody>
+        </table>
+      </div>
+    </section>
+
+    <section class="card">
+      <div class="label">Recent Intents</div>
       <div style="overflow-x:auto;margin-top:0.5rem">
         <table>
           <thead>
@@ -132,144 +194,156 @@
         </table>
       </div>
     </section>
-    <section class="card">
-      <div class="label">Journal (trd-*)</div>
-      <div style="overflow-x:auto;margin-top:0.5rem">
-        <table>
-          <thead>
-            <tr><th>ID</th><th>Kind</th><th>Instrument</th><th>Outcome</th></tr>
-          </thead>
-          <tbody id="journal"></tbody>
-        </table>
-      </div>
-    </section>
   </main>
   <div class="footer">
-    JSON: <a href="/status">/status</a> · <a href="/health">/health</a> ·
-    <a href="/positions">/positions</a> · <a href="/risk">/risk</a> ·
-    <a href="/portfolio">/portfolio</a> · <a href="/journal">/journal</a> ·
-    <a href="/intel">/intel</a>
+    JSON:
+    <a href="/status">/status</a> ·
+    <a href="/trade-helper">/trade-helper</a> ·
+    <a href="/readiness">/readiness</a> ·
+    <a href="/intel">/intel</a> ·
+    <a href="/positions">/positions</a> ·
+    <a href="/intents">/intents</a> ·
+    <a href="/risk">/risk</a>
   </div>
   <script>
+    function money(v) {
+      if (v === undefined || v === null || v === "") return "—";
+      const n = Number(v);
+      if (Number.isFinite(n)) return "$" + n.toFixed(2);
+      return "$" + v;
+    }
+    function esc(s) {
+      return String(s ?? "").replace(/[&<>"']/g, c => ({
+        "&":"&amp;","<":"&lt;",">":"&gt;","\"":"&quot;","'":"&#39;"
+      }[c]));
+    }
+
+    async function loadHelper(refresh) {
+      const url = refresh ? "/trade-helper?refresh=true" : "/trade-helper";
+      const helper = await fetch(url).then(r => r.json());
+      const meta = document.getElementById("helper-meta");
+      const rows = document.getElementById("helper-rows");
+      const setups = helper.setups || [];
+      meta.innerHTML = `
+        <span class="${helper.enabled ? "ok" : "warn"}">${helper.enabled ? "LIVE_FEEDS on" : "feeds off"}</span>
+        · setups: <strong>${setups.length}</strong>
+        ${helper.refreshed ? " · refreshed" : ""}
+        ${helper.cooldown_remaining_seconds ? ` · cooldown ${helper.cooldown_remaining_seconds}s` : ""}
+        ${(helper.errors && helper.errors[0]) ? `<div class="warn" style="margin-top:0.35rem">${esc(helper.errors[0])}</div>` : ""}
+      `;
+      rows.innerHTML = setups.length ? setups.map(s => `
+        <tr>
+          <td>${esc(s.venue)}</td>
+          <td>${esc(s.symbol)}<div class="thesis">${esc((s.thesis || "").slice(0, 90))}</div></td>
+          <td>${esc(s.direction)}</td>
+          <td>${esc(s.entry)}</td>
+          <td>${esc(s.target_exit)}</td>
+          <td>${esc(s.stop_loss)}</td>
+          <td>${money(s.position_size_usd)}</td>
+          <td>${esc(s.risk_reward_ratio)}</td>
+          <td>${esc(s.confidence)}</td>
+        </tr>`).join("") : `<tr><td colspan="9" class="sub">No setups yet — enable LIVE_FEEDS_ENABLED or click Refresh Setups</td></tr>`;
+      return helper;
+    }
+
     async function load() {
-      const [status, risk, intents, portfolio, journal, intel] = await Promise.all([
+      const [status, readiness, intents, positions, intel] = await Promise.all([
         fetch("/status").then(r => r.json()),
-        fetch("/risk").then(r => r.json()),
+        fetch("/readiness").then(r => r.json()),
         fetch("/intents?limit=8").then(r => r.json()),
-        fetch("/portfolio").then(r => r.json()),
-        fetch("/journal?limit=8").then(r => r.json()),
+        fetch("/positions").then(r => r.json()),
         fetch("/intel?limit=8&movers=5").then(r => r.json()),
       ]);
+      await loadHelper(false);
+
+      document.getElementById("mode-badge").textContent =
+        (status.platform_mode || "dual") + " · " + (status.mode || "paper");
+
       const ks = status.kill_switch || {};
       const kpi = document.getElementById("kpi");
       kpi.innerHTML = `
-        <div class="card"><div class="label">Mode</div><div class="value">${status.mode}</div></div>
-        <div class="card"><div class="label">Running</div><div class="value ${status.running ? "ok" : "warn"}">${status.running}</div></div>
-        <div class="card"><div class="label">Equity</div><div class="value">$${status.equity_usd}</div></div>
-        <div class="card"><div class="label">Cash</div><div class="value">$${status.cash_usd}</div></div>
-        <div class="card"><div class="label">Loops</div><div class="value">${status.loops_completed}</div></div>
+        <div class="card"><div class="label">Mode</div><div class="value">${esc(status.mode)}</div></div>
+        <div class="card"><div class="label">Platform</div><div class="value">${esc(status.platform_mode || "dual")}</div></div>
+        <div class="card"><div class="label">Equity</div><div class="value">${money(status.equity_usd)}</div></div>
+        <div class="card"><div class="label">Cash</div><div class="value">${money(status.cash_usd)}</div></div>
+        <div class="card"><div class="label">Loops</div><div class="value">${esc(status.loops_completed)}</div></div>
         <div class="card"><div class="label">Kill switch</div><div class="value ${ks.active ? "bad" : "ok"}">${ks.active ? "TRIPPED" : "ok"}</div></div>
-        <div class="card"><div class="label">Daily PnL</div><div class="value">${risk.daily_pnl_usd}</div></div>
-        <div class="card"><div class="label">Drawdown</div><div class="value">${risk.drawdown_pct}%</div></div>
+        <div class="card"><div class="label">Drawdown</div><div class="value">${esc(status.drawdown_pct)}%</div></div>
         <div class="card"><div class="label">Live feeds</div><div class="value ${status.live_feeds_enabled ? "ok" : "warn"}">${status.live_feeds_enabled ? "ON" : "off"}</div></div>
-      `;
-      const venueMap = status.venues || {};
-      const venueOrder = ["kalshi", "okx_us", "polymarket_us", "public", "paper"];
-      document.getElementById("venues").innerHTML = venueOrder.map(name => {
-        const v = venueMap[name] || {};
-        const wired = v.wired ? "ok" : "warn";
-        const live = v.allow_live ? " · live-opt-in" : "";
-        return `<span class="pill ${wired}">${name}${v.wired ? " ✓" : ""}${live}</span>`;
-      }).join(" ") || "<span class='sub'>none</span>";
-
-      const feedHealth = (portfolio.live_feeds && portfolio.live_feeds.health) || status.feed_health || {};
-      const feedsObj = feedHealth.feeds || feedHealth;
-      const feedNames = Object.keys(feedsObj);
-      document.getElementById("feeds").innerHTML = feedNames.length
-        ? feedNames.map(name => {
-            const h = feedsObj[name] || {};
-            const cls = h.ok ? "ok" : "warn";
-            return `<span class="pill ${cls}">${name}${h.ok ? " ✓" : " · " + (h.last_error || h.detail || "idle")}</span>`;
-          }).join(" ")
-        : `<span class="sub">${status.live_feeds_enabled ? "awaiting first poll" : "LIVE_FEEDS_ENABLED=false"}</span>`;
-
-      const ov = portfolio.overlap || {};
-      const wl = (portfolio.watchlist || []).map(w => w.symbol).join(", ") || "—";
-      const staleCls = portfolio.stale ? "warn" : "ok";
-      document.getElementById("portfolio").innerHTML = `
-        <div><span class="${staleCls}">as_of: ${portfolio.as_of || "null"} ${portfolio.stale ? "(stale)" : ""}</span></div>
-        <div class="sub" style="margin-top:0.35rem">source: ${portfolio.loaded_from || "—"}</div>
-        <div style="margin-top:0.5rem">Watchlist: ${wl}</div>
-        <div style="margin-top:0.5rem">
-          Crypto combined: <strong>${ov.crypto_combined_pct || "0"}%</strong>
-          / cap ${ov.crypto_combined_cap_pct || "—"}%
-          · Tech/semi: <strong>${ov.tech_semi_overlap_pct || "0"}%</strong>
-          / cap ${ov.tech_semi_cap_pct || "—"}%
-        </div>
-        ${(portfolio.warnings || []).slice(0, 3).map(w => `<div class="warn" style="margin-top:0.35rem;font-size:0.85rem">${w}</div>`).join("")}
       `;
 
       const intelEl = document.getElementById("intel");
-      const intelEnabled = intel && intel.enabled;
       const snapCount = (intel && (intel.snapshot_count || (intel.snapshots || []).length)) || 0;
-      const sigCount = (intel && (intel.signal_count || (intel.signals || []).length)) || 0;
       intelEl.innerHTML = `
-        <span class="${intelEnabled ? "ok" : "warn"}">${intelEnabled ? "LIVE_FEEDS on" : "feeds off / paper demo"}</span>
+        <span class="${intel && intel.enabled ? "ok" : "warn"}">${intel && intel.enabled ? "LIVE_FEEDS on" : "feeds off / paper demo"}</span>
         · snapshots: <strong>${snapCount}</strong>
-        · helpers: <strong>${sigCount}</strong>
-        ${intel && intel.captured_at ? `· as_of ${intel.captured_at}` : ""}
-        ${(intel && intel.errors && intel.errors.length) ? `<div class="warn" style="margin-top:0.35rem;font-size:0.85rem">${intel.errors[0]}</div>` : ""}
+        ${intel && intel.captured_at ? `· as_of ${esc(intel.captured_at)}` : ""}
       `;
       const intelBody = document.getElementById("intel-rows");
       const movers = (intel && (intel.movers || []).length ? intel.movers : (intel && intel.snapshots) || []).slice(0, 6);
       intelBody.innerHTML = movers.length ? movers.map(m => `
         <tr>
-          <td>${m.venue || "—"}</td>
-          <td>${(m.question || m.symbol_or_slug || m.slug || m.ticker || "—").toString().slice(0, 42)}</td>
-          <td>${m.yes_price ?? "—"}</td>
-          <td class="${Number(m.delta_prob) > 0 ? "ok" : (Number(m.delta_prob) < 0 ? "bad" : "")}">${m.delta_prob ?? "—"}</td>
-          <td>${m.category || "—"}</td>
-        </tr>`).join("") : `<tr><td colspan="5" class="sub">No intel snapshots yet — enable LIVE_FEEDS_ENABLED and run a tick</td></tr>`;
-      const sigEl = document.getElementById("intel-signals");
-      const signals = (intel && intel.signals) || [];
-      sigEl.innerHTML = signals.length
-        ? signals.slice(0, 4).map(s =>
-            `<div style="margin-bottom:0.45rem"><span class="pill">${s.venue}</span> <strong>${s.suggested_side}</strong> ${s.symbol_or_slug}
-             <div class="sub">${(s.thesis || "").slice(0, 110)}</div></div>`
-          ).join("")
-        : `<span class="sub">No Trade Helper signals yet</span>`;
+          <td>${esc(m.venue)}</td>
+          <td>${esc((m.question || m.symbol_or_slug || m.slug || m.ticker || "—").toString().slice(0, 42))}</td>
+          <td>${esc(m.yes_price ?? "—")}</td>
+          <td class="${Number(m.delta_prob) > 0 ? "ok" : (Number(m.delta_prob) < 0 ? "bad" : "")}">${esc(m.delta_prob ?? "—")}</td>
+          <td>${esc(m.category || "—")}</td>
+        </tr>`).join("") : `<tr><td colspan="5" class="sub">No intel snapshots yet</td></tr>`;
 
-      document.getElementById("strategies").innerHTML = (status.active_strategies || [])
-        .map(s => `<span class="pill">${s}</span>`).join(" ") || "<span class='sub'>none</span>";
-      const gradBody = document.getElementById("grad");
-      const grads = (risk.graduation || []);
-      gradBody.innerHTML = grads.length ? grads.map(g => `
+      const rMeta = document.getElementById("readiness-meta");
+      rMeta.innerHTML = `
+        Platform ready:
+        <strong class="${readiness.platform_ready ? "ok" : "warn"}">${readiness.platform_ready}</strong>
+        · loops ${esc(readiness.loops_completed)}
+        ${(readiness.blockers || []).length ? ` · <span class="warn">${esc((readiness.blockers || []).join("; "))}</span>` : ""}
+      `;
+      const rBody = document.getElementById("readiness-rows");
+      const strats = readiness.strategies || [];
+      rBody.innerHTML = strats.length ? strats.map(s => `
         <tr>
-          <td>${g.strategy_id}</td>
-          <td>${g.venue || "—"}</td>
-          <td>${g.trade_count}/${g.min_trades}</td>
-          <td>${g.net_expectancy_usd}</td>
-          <td class="${g.ready ? "ok" : "warn"}">${g.ready}</td>
-        </tr>`).join("") : `<tr><td colspan="5" class="sub">No strategy stats yet</td></tr>`;
+          <td>${esc(s.strategy)}</td>
+          <td>${esc(s.ticks_completed)}</td>
+          <td>${esc(s.fills_total)}</td>
+          <td>${esc(s.expectancy_usd)}</td>
+          <td>${esc(s.max_drawdown_pct)}</td>
+          <td class="${s.ready_for_live ? "ok" : "warn"}">${s.ready_for_live}</td>
+          <td class="sub">${esc((s.blockers || []).join("; ") || "—")}</td>
+        </tr>`).join("") : `<tr><td colspan="7" class="sub">No strategy stats yet</td></tr>`;
+
+      const posBody = document.getElementById("positions");
+      const pos = positions.positions || [];
+      posBody.innerHTML = pos.length ? pos.map(p => `
+        <tr>
+          <td>${esc(p.venue)}</td>
+          <td>${esc(p.symbol)}</td>
+          <td>${esc(p.quantity)}</td>
+          <td>${esc(p.avg_cost)}</td>
+          <td>${esc(p.market_value ?? "—")}</td>
+        </tr>`).join("") : `<tr><td colspan="5" class="sub">No open positions</td></tr>`;
+
       const intentBody = document.getElementById("intents");
-      const rows = (intents.intents || []);
+      const rows = intents.intents || [];
       intentBody.innerHTML = rows.length ? rows.map(i => `
         <tr>
-          <td>${i.strategy_id}</td>
-          <td>${i.symbol}</td>
-          <td>${i.side}</td>
-          <td>${i.state}</td>
+          <td>${esc(i.strategy_id)}</td>
+          <td>${esc(i.symbol)}</td>
+          <td>${esc(i.side)}</td>
+          <td>${esc(i.state)}</td>
         </tr>`).join("") : `<tr><td colspan="4" class="sub">No intents yet</td></tr>`;
-      const journalBody = document.getElementById("journal");
-      const jrows = (journal.records || []);
-      journalBody.innerHTML = jrows.length ? jrows.map(r => `
-        <tr>
-          <td>${r.id}</td>
-          <td>${r.kind}</td>
-          <td>${r.instrument || "—"}</td>
-          <td>${r.outcome || "—"}</td>
-        </tr>`).join("") : `<tr><td colspan="4" class="sub">${journal.enabled ? "No records yet" : "TRADING_JOURNAL_PATH unset (in-memory only)"}</td></tr>`;
     }
+
+    document.getElementById("refresh-setups").addEventListener("click", async (ev) => {
+      const btn = ev.currentTarget;
+      btn.disabled = true;
+      try {
+        await loadHelper(true);
+      } catch (e) {
+        console.error(e);
+      } finally {
+        btn.disabled = false;
+      }
+    });
+
     load().catch(console.error);
     setInterval(() => load().catch(console.error), 15000);
   </script>

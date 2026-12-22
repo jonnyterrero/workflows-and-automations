@@ -13,6 +13,7 @@ from sqlalchemy import (
     Boolean,
     DateTime,
     Index,
+    Integer,
     Numeric,
     String,
     Text,
@@ -231,6 +232,57 @@ class KillSwitchStateRow(Base):
     reason: Mapped[str | None] = mapped_column(Text, nullable=True)
     tripped_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     reset_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
+class WorkerStateRow(Base):
+    """Singleton runtime/account state hydrated across cold serverless boots."""
+
+    __tablename__ = "worker_state"
+
+    id: Mapped[int] = mapped_column(primary_key=True)  # always 1
+    cash_usd: Mapped[Decimal] = mapped_column(Numeric(24, 10), nullable=False, default=0)
+    equity_usd: Mapped[Decimal] = mapped_column(Numeric(24, 10), nullable=False, default=0)
+    realized_pnl_usd: Mapped[Decimal] = mapped_column(
+        Numeric(24, 10), nullable=False, default=0
+    )
+    unrealized_pnl_usd: Mapped[Decimal] = mapped_column(
+        Numeric(24, 10), nullable=False, default=0
+    )
+    peak_equity_usd: Mapped[Decimal] = mapped_column(
+        Numeric(24, 10), nullable=False, default=0
+    )
+    drawdown_pct: Mapped[Decimal] = mapped_column(Numeric(12, 6), nullable=False, default=0)
+    loops_completed: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    kill_switch_active: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    kill_switch_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
+    mode: Mapped[str] = mapped_column(String(16), nullable=False, default="paper")
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+
+
+class TradeSetupRow(Base):
+    """Persisted Trade Helper setups (decision-support only — never auto-executed)."""
+
+    __tablename__ = "trade_setups"
+    __table_args__ = (
+        Index("ix_trade_setups_created_at", "created_at"),
+        Index("ix_trade_setups_batch", "batch_id"),
+    )
+
+    setup_id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    venue: Mapped[str] = mapped_column(String(32), nullable=False)
+    symbol: Mapped[str] = mapped_column(String(64), nullable=False)
+    direction: Mapped[str] = mapped_column(String(8), nullable=False)
+    thesis: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    entry: Mapped[Decimal] = mapped_column(Numeric(24, 10), nullable=False)
+    target_exit: Mapped[Decimal] = mapped_column(Numeric(24, 10), nullable=False)
+    stop_loss: Mapped[Decimal] = mapped_column(Numeric(24, 10), nullable=False)
+    position_size_usd: Mapped[Decimal] = mapped_column(Numeric(24, 10), nullable=False)
+    risk_reward_ratio: Mapped[Decimal] = mapped_column(Numeric(12, 6), nullable=False)
+    confidence: Mapped[Decimal] = mapped_column(Numeric(8, 6), nullable=False)
+    catalysts_json: Mapped[str | None] = mapped_column(Text, nullable=True)
+    risk_note: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    batch_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
 
 
 class IntelSnapshotRow(Base):
@@ -835,6 +887,292 @@ class Ledger:
         movers.sort(key=lambda r: abs(Decimal(str(r["delta_prob"]))), reverse=True)
         return movers[:limit]
 
+    async def upsert_worker_state(
+        self,
+        *,
+        cash_usd: Decimal,
+        equity_usd: Decimal,
+        realized_pnl_usd: Decimal,
+        unrealized_pnl_usd: Decimal,
+        peak_equity_usd: Decimal,
+        drawdown_pct: Decimal,
+        loops_completed: int,
+        kill_switch_active: bool,
+        kill_switch_reason: str | None,
+        mode: ExecutionMode | str,
+    ) -> None:
+        """Persist singleton runtime state for cold-start hydration."""
+        mode_value = mode.value if isinstance(mode, ExecutionMode) else str(mode)
+        now = datetime.now(UTC)
+        async with self._session_factory() as session:
+            row = await session.get(WorkerStateRow, 1)
+            if row is None:
+                session.add(
+                    WorkerStateRow(
+                        id=1,
+                        cash_usd=cash_usd,
+                        equity_usd=equity_usd,
+                        realized_pnl_usd=realized_pnl_usd,
+                        unrealized_pnl_usd=unrealized_pnl_usd,
+                        peak_equity_usd=peak_equity_usd,
+                        drawdown_pct=drawdown_pct,
+                        loops_completed=int(loops_completed),
+                        kill_switch_active=bool(kill_switch_active),
+                        kill_switch_reason=kill_switch_reason,
+                        mode=mode_value,
+                        updated_at=now,
+                    )
+                )
+            else:
+                row.cash_usd = cash_usd
+                row.equity_usd = equity_usd
+                row.realized_pnl_usd = realized_pnl_usd
+                row.unrealized_pnl_usd = unrealized_pnl_usd
+                row.peak_equity_usd = peak_equity_usd
+                row.drawdown_pct = drawdown_pct
+                row.loops_completed = int(loops_completed)
+                row.kill_switch_active = bool(kill_switch_active)
+                row.kill_switch_reason = kill_switch_reason
+                row.mode = mode_value
+                row.updated_at = now
+            await session.commit()
+
+    async def get_worker_state(self) -> dict[str, Any] | None:
+        """Return persisted worker_state singleton, or ``None`` if empty."""
+        async with self._session_factory() as session:
+            row = await session.get(WorkerStateRow, 1)
+            if row is None:
+                return None
+            return {
+                "cash_usd": Decimal(row.cash_usd),
+                "equity_usd": Decimal(row.equity_usd),
+                "realized_pnl_usd": Decimal(row.realized_pnl_usd),
+                "unrealized_pnl_usd": Decimal(row.unrealized_pnl_usd),
+                "peak_equity_usd": Decimal(row.peak_equity_usd),
+                "drawdown_pct": Decimal(row.drawdown_pct),
+                "loops_completed": int(row.loops_completed),
+                "kill_switch_active": bool(row.kill_switch_active),
+                "kill_switch_reason": row.kill_switch_reason,
+                "mode": row.mode,
+                "updated_at": row.updated_at.isoformat() if row.updated_at else None,
+            }
+
+    async def get_latest_equity_snapshot(
+        self,
+        mode: ExecutionMode,
+    ) -> dict[str, Any] | None:
+        """Latest equity_snapshots row for a mode (backward-compat hydration)."""
+        async with self._session_factory() as session:
+            snap = (
+                await session.execute(
+                    select(EquitySnapshotRow)
+                    .where(EquitySnapshotRow.mode == mode.value)
+                    .order_by(EquitySnapshotRow.captured_at.desc())
+                    .limit(1)
+                )
+            ).scalar_one_or_none()
+            if snap is None:
+                return None
+            return {
+                "equity_usd": Decimal(snap.equity_usd),
+                "peak_equity_usd": Decimal(snap.peak_equity_usd),
+                "cash_usd": Decimal(snap.cash_usd),
+                "daily_pnl_usd": Decimal(snap.daily_pnl_usd),
+                "mode": snap.mode,
+                "captured_at": snap.captured_at.isoformat() if snap.captured_at else None,
+            }
+
+    async def derive_paper_cash_from_positions(
+        self,
+        mode: ExecutionMode,
+        *,
+        starting_cash_usd: Decimal,
+    ) -> Decimal:
+        """Estimate cash when worker_state/snapshots are missing but positions exist."""
+        positions = await self.list_positions(mode)
+        if not positions:
+            return starting_cash_usd
+        cost_basis = sum(
+            (p.quantity * p.avg_cost for p in positions),
+            Decimal("0"),
+        )
+        cash = starting_cash_usd - cost_basis
+        return cash if cash >= 0 else Decimal("0")
+
+    async def save_trade_setups(
+        self,
+        setups: list[dict[str, Any] | Any],
+        *,
+        batch_id: str | None = None,
+    ) -> int:
+        """Persist a batch of Trade Helper setups. Returns rows inserted."""
+        if not setups:
+            return 0
+        async with self._session_factory() as session:
+            for raw in setups:
+                if isinstance(raw, dict):
+                    data = raw
+                else:
+                    data = raw.to_dict() if hasattr(raw, "to_dict") else dict(raw.__dict__)
+                catalysts = data.get("catalysts") or []
+                import json
+
+                if isinstance(catalysts, str):
+                    catalysts_json = catalysts
+                else:
+                    catalysts_json = json.dumps(list(catalysts), default=str)
+                created_at = data.get("created_at") or datetime.now(UTC)
+                if isinstance(created_at, str):
+                    created_at = datetime.fromisoformat(created_at.replace("Z", "+00:00"))
+                session.add(
+                    TradeSetupRow(
+                        setup_id=str(data["setup_id"]),
+                        venue=str(data["venue"]),
+                        symbol=str(data["symbol"]),
+                        direction=str(data["direction"]),
+                        thesis=str(data.get("thesis") or ""),
+                        entry=Decimal(str(data["entry"])),
+                        target_exit=Decimal(str(data["target_exit"])),
+                        stop_loss=Decimal(str(data["stop_loss"])),
+                        position_size_usd=Decimal(str(data["position_size_usd"])),
+                        risk_reward_ratio=Decimal(str(data["risk_reward_ratio"])),
+                        confidence=Decimal(str(data["confidence"])),
+                        catalysts_json=catalysts_json,
+                        risk_note=str(data.get("risk_note") or ""),
+                        batch_id=str(data.get("batch_id") or batch_id or "") or None,
+                        created_at=created_at,
+                    )
+                )
+            await session.commit()
+        return len(setups)
+
+    async def list_latest_trade_setups(self, *, limit: int = 20) -> list[dict[str, Any]]:
+        """Return the newest Trade Helper setups (latest batch when batch_id set)."""
+        async with self._session_factory() as session:
+            latest_batch = (
+                await session.execute(
+                    select(TradeSetupRow.batch_id)
+                    .where(TradeSetupRow.batch_id.is_not(None))
+                    .order_by(TradeSetupRow.created_at.desc())
+                    .limit(1)
+                )
+            ).scalar_one_or_none()
+            if latest_batch:
+                stmt = (
+                    select(TradeSetupRow)
+                    .where(TradeSetupRow.batch_id == latest_batch)
+                    .order_by(TradeSetupRow.confidence.desc())
+                    .limit(limit)
+                )
+            else:
+                stmt = (
+                    select(TradeSetupRow)
+                    .order_by(TradeSetupRow.created_at.desc())
+                    .limit(limit)
+                )
+            rows = (await session.execute(stmt)).scalars().all()
+            return [_trade_setup_row_to_dict(r) for r in rows]
+
+    async def strategy_readiness(
+        self,
+        strategy_ids: list[str],
+        *,
+        mode: ExecutionMode,
+        loops_completed: int,
+        kill_switch_active: bool,
+        min_ticks: int = 50,
+        min_fills: int = 10,
+        max_drawdown_pct: Decimal = Decimal("5"),
+        min_expectancy_usd: Decimal = Decimal("0"),
+    ) -> list[dict[str, Any]]:
+        """Stage 0 paper graduation readiness per strategy from ledger facts."""
+        ws = await self.get_worker_state()
+        platform_drawdown = (
+            Decimal(ws["drawdown_pct"]) if ws is not None else Decimal("0")
+        )
+        if ws is None:
+            snap = await self.get_latest_equity_snapshot(mode)
+            if snap is not None:
+                peak = snap["peak_equity_usd"] or snap["equity_usd"]
+                if peak > 0:
+                    platform_drawdown = max(
+                        Decimal("0"),
+                        (peak - snap["equity_usd"]) / peak * Decimal("100"),
+                    )
+
+        results: list[dict[str, Any]] = []
+        for strategy_id in strategy_ids:
+            async with self._session_factory() as session:
+                intent_count = (
+                    await session.execute(
+                        select(func.count())
+                        .select_from(OrderIntentRow)
+                        .where(OrderIntentRow.strategy_id == strategy_id)
+                    )
+                ).scalar_one()
+                fill_count = (
+                    await session.execute(
+                        select(func.count())
+                        .select_from(FillRow)
+                        .join(OrderIntentRow, FillRow.order_id == OrderIntentRow.id)
+                        .where(OrderIntentRow.strategy_id == strategy_id)
+                    )
+                ).scalar_one()
+                ticks = (
+                    await session.execute(
+                        select(func.count())
+                        .select_from(StrategyRunRow)
+                        .where(StrategyRunRow.strategy_id == strategy_id)
+                    )
+                ).scalar_one()
+
+            stats = await self.get_strategy_stats(strategy_id)
+            # Prefer platform drawdown when strategy-level DD is unset.
+            dd = stats.max_drawdown_pct or platform_drawdown
+            ticks_done = max(int(ticks), int(loops_completed))
+            blockers: list[str] = []
+            if ticks_done < min_ticks:
+                blockers.append(f"need {min_ticks} ticks (have {ticks_done})")
+            if int(fill_count) < min_fills:
+                blockers.append(f"need {min_fills} fills (have {int(fill_count)})")
+            if dd >= max_drawdown_pct:
+                blockers.append(
+                    f"max drawdown {dd}% >= {max_drawdown_pct}% gate"
+                )
+            if stats.net_expectancy_usd < min_expectancy_usd:
+                blockers.append(
+                    f"expectancy {stats.net_expectancy_usd} < {min_expectancy_usd}"
+                )
+            if kill_switch_active:
+                blockers.append("kill switch active")
+
+            realized = (
+                stats.net_expectancy_usd * Decimal(stats.trade_count)
+                if stats.trade_count
+                else Decimal("0")
+            )
+            results.append(
+                {
+                    "strategy": strategy_id,
+                    "mode": mode.value,
+                    "ticks_completed": ticks_done,
+                    "intents_total": int(intent_count),
+                    "fills_total": int(fill_count),
+                    "realized_pnl": str(realized),
+                    "expectancy_usd": str(stats.net_expectancy_usd),
+                    "max_drawdown_pct": str(dd),
+                    "ready_for_live": len(blockers) == 0,
+                    "blockers": blockers,
+                    "gates": {
+                        "min_ticks": min_ticks,
+                        "min_fills": min_fills,
+                        "max_drawdown_pct": str(max_drawdown_pct),
+                        "min_expectancy_usd": str(min_expectancy_usd),
+                    },
+                }
+            )
+        return results
+
     async def graduation_progress(
         self,
         strategy_ids: list[str],
@@ -904,6 +1242,38 @@ def _intel_row_to_dict(row: IntelSnapshotRow) -> dict[str, Any]:
         "liquidity": str(row.liquidity) if row.liquidity is not None else None,
         "delta_prob": str(row.delta_prob) if row.delta_prob is not None else None,
         "captured_at": row.captured_at.isoformat() if row.captured_at else None,
+    }
+
+
+def _trade_setup_row_to_dict(row: TradeSetupRow) -> dict[str, Any]:
+    import json
+
+    catalysts: list[Any] = []
+    if row.catalysts_json:
+        try:
+            parsed = json.loads(row.catalysts_json)
+            if isinstance(parsed, list):
+                catalysts = parsed
+            elif isinstance(parsed, dict) and "items" in parsed:
+                catalysts = list(parsed["items"])
+        except json.JSONDecodeError:
+            catalysts = []
+    return {
+        "setup_id": row.setup_id,
+        "venue": row.venue,
+        "symbol": row.symbol,
+        "direction": row.direction,
+        "thesis": row.thesis,
+        "entry": str(row.entry),
+        "target_exit": str(row.target_exit),
+        "stop_loss": str(row.stop_loss),
+        "position_size_usd": str(row.position_size_usd),
+        "risk_reward_ratio": str(row.risk_reward_ratio),
+        "confidence": float(row.confidence),
+        "catalysts": catalysts,
+        "risk_note": row.risk_note,
+        "batch_id": row.batch_id,
+        "created_at": row.created_at.isoformat() if row.created_at else None,
     }
 
 

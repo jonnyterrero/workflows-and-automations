@@ -79,6 +79,9 @@ class WorkerState:
         self.intel_snapshot_count: int = 0
         self.intel_captured_at: str | None = None
         self.platform_mode: str = "autonomous"  # autonomous | trade_helper | dual
+        self.paused_strategies: list[str] = []
+        # Where cash/equity/loops were restored from on this boot
+        self.runtime_state_source: str = "defaults"
 
 
 class AutonomousWorker:
@@ -219,7 +222,22 @@ class AutonomousWorker:
         self.trade_helper.feeds = self.feeds
         self.trade_helper.intel = self.intel
 
+        # Feed health must be non-empty on cold start (not_queried until first tick).
+        if self.feeds is not None:
+            self.state.feed_health = self.feeds.health_snapshot()
+            self.state.live_feeds_enabled = self.feeds.enabled
+
         await self._hydrate_runtime_state()
+        await self._hydrate_control_state()
+
+    async def _hydrate_control_state(self) -> None:
+        """Restore platform_mode + paused strategies from Neon/SQLite."""
+        ctrl = await self.ledger.get_control_state()
+        mode = str(ctrl.get("platform_mode") or "dual").strip().lower()
+        if mode not in ("autonomous", "trade_helper", "dual"):
+            mode = "dual"
+        self.state.platform_mode = mode
+        self.state.paused_strategies = list(ctrl.get("paused_strategies") or [])
 
     async def _hydrate_runtime_state(self) -> None:
         """Restore cash/equity/loops/positions from ledger on cold serverless boot.
@@ -241,8 +259,10 @@ class AutonomousWorker:
         unrealized = Decimal(0)
         drawdown = Decimal(0)
         loops = 0
+        source = "seed"
 
         if ws is not None:
+            source = "worker_state"
             cash = Decimal(ws["cash_usd"])
             equity = Decimal(ws["equity_usd"])
             peak = Decimal(ws["peak_equity_usd"]) or equity
@@ -255,6 +275,7 @@ class AutonomousWorker:
             self.state.kill_switch_reason = ws.get("kill_switch_reason")
             self.risk._kill_switch_active = self.state.kill_switch_active
         elif snap is not None:
+            source = "equity_snapshot"
             cash = Decimal(snap["cash_usd"])
             equity = Decimal(snap["equity_usd"])
             peak = Decimal(snap["peak_equity_usd"]) or equity
@@ -265,6 +286,7 @@ class AutonomousWorker:
                     (peak - equity) / peak * Decimal(100),
                 )
         elif positions:
+            source = "positions"
             cash = await self.ledger.derive_paper_cash_from_positions(
                 mode,
                 starting_cash_usd=starting,
@@ -283,6 +305,7 @@ class AutonomousWorker:
                 Decimal(0),
             )
         else:
+            source = "seed"
             # Truly empty ledger: seed first equity snapshot for paper mode.
             if mode == ExecutionMode.PAPER:
                 await self.ledger.record_equity_snapshot(
@@ -307,6 +330,7 @@ class AutonomousWorker:
         self.state.unrealized_pnl_usd = unrealized
         self.state.drawdown_pct = drawdown
         self.state.loops_completed = loops
+        self.state.runtime_state_source = source
 
         # Ensure worker_state exists after hydration so subsequent cold boots work.
         await self._persist_worker_state()
@@ -325,6 +349,77 @@ class AutonomousWorker:
             kill_switch_reason=self.state.kill_switch_reason,
             mode=self.settings.execution_mode,
         )
+
+    async def set_platform_mode(self, mode: str, *, reason: str = "") -> dict[str, Any]:
+        """Switch autonomous / trade_helper / dual. Never enables live trading."""
+        normalized = (mode or "").strip().lower()
+        if normalized not in ("autonomous", "trade_helper", "dual"):
+            raise ValueError("platform_mode must be autonomous|trade_helper|dual")
+        ctrl = await self.ledger.upsert_control_state(platform_mode=normalized)
+        self.state.platform_mode = normalized
+        await self.ledger.record_admin_audit(
+            action="platform_mode",
+            reason=reason or f"set to {normalized}",
+            detail={"platform_mode": normalized},
+        )
+        return ctrl
+
+    async def pause_strategy(self, strategy_id: str, *, reason: str = "") -> dict[str, Any]:
+        sid = (strategy_id or "").strip()
+        if not sid:
+            raise ValueError("strategy_id required")
+        paused = set(self.state.paused_strategies)
+        paused.add(sid)
+        ctrl = await self.ledger.upsert_control_state(paused_strategies=sorted(paused))
+        self.state.paused_strategies = list(ctrl["paused_strategies"])
+        await self.ledger.record_admin_audit(
+            action="strategy_pause",
+            reason=reason or f"pause {sid}",
+            detail={"strategy_id": sid},
+        )
+        return ctrl
+
+    async def resume_strategy(self, strategy_id: str, *, reason: str = "") -> dict[str, Any]:
+        sid = (strategy_id or "").strip()
+        if not sid:
+            raise ValueError("strategy_id required")
+        paused = {s for s in self.state.paused_strategies if s != sid}
+        ctrl = await self.ledger.upsert_control_state(paused_strategies=sorted(paused))
+        self.state.paused_strategies = list(ctrl["paused_strategies"])
+        await self.ledger.record_admin_audit(
+            action="strategy_resume",
+            reason=reason or f"resume {sid}",
+            detail={"strategy_id": sid},
+        )
+        return ctrl
+
+    async def retire_demo_positions(self, *, reason: str = "retire_demo") -> dict[str, Any]:
+        """Zero leftover paper ``*-DEMO`` positions; keep fills/history."""
+        if self.settings.execution_mode != ExecutionMode.PAPER:
+            raise PermissionError("demo retirement only allowed in paper mode")
+        result = await self.ledger.retire_demo_positions(
+            self.settings.execution_mode,
+            reason=reason,
+        )
+        # Re-hydrate paper adapter so in-memory inventory matches ledger.
+        positions = await self.ledger.list_positions(self.settings.execution_mode)
+        paper = self.adapters_by_venue.get(Venue.PAPER)
+        if isinstance(paper, PaperAdapter):
+            paper.hydrate(cash_usd=self.state.cash_usd, positions=positions)
+            self.state.equity_usd = paper.equity()
+            self.state.cash_usd = paper.cash
+        await self.ledger.record_risk_event(
+            "demo_positions_retired",
+            f"{reason}: retired {result['retired_count']} demo position(s)",
+            kill_switch=self.state.kill_switch_active,
+        )
+        await self.ledger.record_admin_audit(
+            action="retire_demo_positions",
+            reason=reason,
+            detail=result,
+        )
+        await self._persist_worker_state()
+        return result
 
     async def refresh_trade_helper(self, *, force: bool = False) -> list[Any]:
         """Generate Trade Helper setups; persist when live feeds are on."""
@@ -664,6 +759,17 @@ class AutonomousWorker:
                 logger.warning("trade helper refresh failed: %s", exc)
                 summary["trade_helper"] = {"errors": [str(exc)]}
 
+        # Platform mode: autonomous runs strategies; trade_helper skips them;
+        # dual runs both (helper already refreshed above when feeds on).
+        paused = {s.strip() for s in self.state.paused_strategies if s and s.strip()}
+        run_strategies = list(self.strategies)
+        if self.state.platform_mode == "trade_helper":
+            run_strategies = []
+            summary["platform_mode_note"] = "trade_helper — autonomous strategies skipped"
+        elif paused:
+            run_strategies = [s for s in self.strategies if s.id not in paused]
+            summary["paused_strategies"] = sorted(paused)
+
         # Run strategies concurrently; isolate failures per strategy.
         async def _run_strategy(strategy: Strategy) -> dict[str, Any]:
             run_id = await self.ledger.start_strategy_run(strategy.id, mode)
@@ -719,7 +825,7 @@ class AutonomousWorker:
             }
 
         results = await asyncio.gather(
-            *[_run_strategy(s) for s in self.strategies],
+            *[_run_strategy(s) for s in run_strategies],
             return_exceptions=False,
         )
         for result in results:

@@ -334,15 +334,17 @@ async def test_dashboard_html_dual_mode_sections(shared_db) -> None:
         dash = await client.get("/")
         assert dash.status_code == 200
         html = dash.text
-        assert "Account &amp; Ledger Summary" in html or "Account & Ledger Summary" in html
+        assert "Autonomous Trading Worker" in html
         assert "Trade Helper Setups" in html
-        assert "Refresh Setups" in html
+        assert "Commander Controls" in html
         assert "Live Prediction Intel" in html
         assert "Graduation Readiness" in html
         assert "Open Positions" in html
-        assert "Recent Intents" in html
+        assert "Recent Orders" in html or "Recent Intents" in html
+        assert "PAPER MODE" in html
         assert "/trade-helper" in html
         assert "/readiness" in html
+        assert "/equity" in html
 
         for path in ("/trade-helper", "/readiness", "/status", "/positions", "/intents"):
             resp = await client.get(path)

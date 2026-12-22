@@ -50,6 +50,23 @@ def test_evaluate_binary_edge_fails_tight_mid() -> None:
     assert result["passes"] is False
 
 
+def test_kalshi_sizing_rejects_penny_longshots_and_caps_contracts() -> None:
+    strategy = Stage0KalshiStrategy(mode=ExecutionMode.PAPER)
+    # $0.01 would previously mint ~2000 contracts under a $20 budget.
+    assert strategy._size_contracts(Decimal("1000"), Decimal("0.01")) == Decimal(0)
+    qty = strategy._size_contracts(Decimal("1000"), Decimal("0.05"))
+    assert qty <= Decimal("200")
+    assert qty * Decimal("0.05") <= Decimal("25")
+    mid = strategy._size_contracts(Decimal("1000"), Decimal("0.40"))
+    assert mid == Decimal("50")  # $20 budget / 0.40, under cap
+
+
+def test_polymarket_sizing_rejects_penny_longshots() -> None:
+    strategy = Stage0PolymarketUSStrategy(mode=ExecutionMode.PAPER)
+    assert strategy._size_contracts(Decimal("1000"), Decimal("0.01")) == Decimal(0)
+    assert strategy._size_contracts(Decimal("1000"), Decimal("0.10")) <= Decimal("200")
+
+
 @pytest.mark.asyncio
 async def test_kalshi_strategy_emits_intent_on_paper() -> None:
     adapter = PaperAdapter()

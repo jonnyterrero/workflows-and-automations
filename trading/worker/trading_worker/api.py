@@ -71,6 +71,11 @@ def create_app(state: WorkerState, worker: AutonomousWorker | None = None) -> Fa
         venues = list(state.active_venues)
         if worker is not None and not venues:
             venues = [v.value for v in worker.adapters_by_venue]
+        # Keep feed_health accurate on cold starts (not_queried) and after ticks.
+        if worker is not None and worker.feeds is not None:
+            state.feed_health = worker.feeds.health_snapshot()
+            state.live_feeds_enabled = worker.feeds.enabled
+            worker._sync_agent_state_view()
         live_flags = dict(state.venue_live_flags)
         known = ("kalshi", "okx_us", "polymarket_us", "public", "paper")
         venue_status = {
@@ -80,9 +85,13 @@ def create_app(state: WorkerState, worker: AutonomousWorker | None = None) -> Fa
             }
             for name in known
         }
+        dd_limit = "15"
+        if worker is not None:
+            dd_limit = str(worker.risk.config.max_drawdown_pct)
         return {
             "mode": state.mode.value,
             "platform_mode": getattr(state, "platform_mode", "dual"),
+            "paused_strategies": list(getattr(state, "paused_strategies", [])),
             "active_strategies": state.active_strategies,
             "active_venues": venues,
             "venues": venue_status,
@@ -98,6 +107,7 @@ def create_app(state: WorkerState, worker: AutonomousWorker | None = None) -> Fa
             "unrealized_pnl_usd": str(getattr(state, "unrealized_pnl_usd", Decimal(0))),
             "peak_equity_usd": str(getattr(state, "peak_equity_usd", state.equity_usd)),
             "drawdown_pct": str(state.drawdown_pct),
+            "drawdown_limit_pct": dd_limit,
             "loops_completed": state.loops_completed,
             "last_error": state.last_error,
             "strategy_errors": dict(state.strategy_errors),
@@ -106,7 +116,9 @@ def create_app(state: WorkerState, worker: AutonomousWorker | None = None) -> Fa
             "feed_health": dict(state.feed_health),
             "agent_state_loaded_from": state.agent_state_loaded_from,
             "agent_state_stale": state.agent_state_stale,
+            "runtime_state_source": getattr(state, "runtime_state_source", "defaults"),
             "overlap_exposure": dict(state.overlap_exposure),
+            "disclaimer": "PAPER MODE — analysis only, not financial advice.",
         }
 
     @app.get("/positions")
@@ -142,6 +154,8 @@ def create_app(state: WorkerState, worker: AutonomousWorker | None = None) -> Fa
                     "limit_price": str(r.limit_price) if r.limit_price is not None else None,
                     "state": r.state.value,
                     "reject_reason": r.reject_reason,
+                    "rationale": r.rationale,
+                    "outcome": r.outcome.value if r.outcome else None,
                     "created_at": r.created_at.isoformat(),
                 }
                 for r in rows
@@ -462,23 +476,224 @@ def create_app(state: WorkerState, worker: AutonomousWorker | None = None) -> Fa
             "errors": errors,
         }
 
+    def _refuse_live_or_limit_raise(body: dict[str, Any] | None) -> None:
+        """Hard refuse any payload that would enable live trading or raise limits."""
+        if not body:
+            return
+        forbidden_true = (
+            "live_enabled",
+            "allow_live",
+            "kalshi_allow_production",
+            "okx_allow_live",
+            "polymarket_us_allow_live",
+            "public_allow_live",
+            "add_funds",
+            "deposit",
+        )
+        for key in forbidden_true:
+            val = body.get(key)
+            if val is True or str(val).lower() in ("1", "true", "yes", "on"):
+                raise HTTPException(
+                    status_code=403,
+                    detail=f"refused: enabling {key} is out of scope for commander API",
+                )
+        for key in (
+            "max_position_pct_equity",
+            "stage1_max_order_usd",
+            "daily_loss_limit_usd",
+            "max_drawdown_pct",
+            "starting_paper_equity_usd",
+        ):
+            if key in body:
+                raise HTTPException(
+                    status_code=403,
+                    detail=f"refused: raising/changing {key} requires a separate process",
+                )
+        if str(body.get("execution_mode") or "").lower() == "live":
+            raise HTTPException(
+                status_code=403,
+                detail="refused: live execution mode is out of scope",
+            )
+
+    async def _read_json(request: Request) -> dict[str, Any]:
+        with suppress(Exception):
+            body = await request.json()
+            if isinstance(body, dict):
+                return body
+        return {}
+
+    @app.get("/equity")
+    async def equity_curve(limit: int = Query(100, ge=1, le=500)) -> dict[str, Any]:
+        """Equity snapshot history for the dashboard curve (real ledger data only)."""
+        if worker is None:
+            return {"points": [], "count": 0}
+        points = await worker.ledger.list_equity_snapshots(
+            worker.settings.execution_mode,
+            limit=limit,
+        )
+        return {"points": points, "count": len(points), "mode": worker.settings.execution_mode.value}
+
+    @app.get("/admin/commander")
+    async def commander_snapshot(
+        _: None = Depends(require_admin),
+    ) -> dict[str, Any]:
+        """Single consolidated read for the trading bot / dashboard commander."""
+        if worker is None:
+            raise HTTPException(status_code=503, detail="worker not attached")
+        status_body = await status()
+        positions_body = await positions()
+        intents_body = await intents(limit=20)
+        intel_body = await intel(limit=30, movers=10)
+        helper_body = await trade_helper(refresh=False, limit=20)
+        ready_body = await readiness()
+        equity_body = await equity_curve(limit=100)
+        audit = await worker.ledger.list_admin_audit(limit=20)
+        return {
+            "ok": True,
+            "status": status_body,
+            "positions": positions_body,
+            "orders": intents_body,
+            "intel": intel_body,
+            "trade_helper": helper_body,
+            "readiness": ready_body,
+            "equity": equity_body,
+            "feed_health": status_body.get("feed_health") or {},
+            "audit": audit,
+            "disclaimer": "PAPER MODE — analysis only, not financial advice.",
+        }
+
+    @app.get("/admin/audit")
+    async def admin_audit(
+        limit: int = Query(50, ge=1, le=200),
+        _: None = Depends(require_admin),
+    ) -> dict[str, Any]:
+        if worker is None:
+            return {"records": []}
+        return {"records": await worker.ledger.list_admin_audit(limit=limit)}
+
+    @app.post("/admin/tick")
+    async def admin_tick(
+        request: Request,
+        _: None = Depends(require_admin),
+    ) -> dict[str, Any]:
+        """Run one paper tick now. Refuses live execution."""
+        body = await _read_json(request)
+        _refuse_live_or_limit_raise(body)
+        if worker is None:
+            raise HTTPException(status_code=503, detail="worker not attached")
+        if worker.settings.execution_mode.value == "live":
+            raise HTTPException(status_code=403, detail="refused: live ticks disabled")
+        reason = str(body.get("reason") or "commander_tick")
+        summary = await worker.run_once()
+        worker.state.loops_completed += 1
+        await worker._persist_worker_state()
+        await worker.ledger.record_admin_audit(
+            action="tick",
+            reason=reason,
+            detail={
+                "proposed": summary.get("proposed"),
+                "fills": summary.get("fills"),
+                "loops_completed": worker.state.loops_completed,
+            },
+        )
+        return {
+            "ok": True,
+            "mode": worker.settings.execution_mode.value,
+            "loops_completed": worker.state.loops_completed,
+            "summary": summary,
+        }
+
+    @app.post("/admin/platform-mode")
+    async def admin_platform_mode(
+        request: Request,
+        _: None = Depends(require_admin),
+    ) -> dict[str, Any]:
+        body = await _read_json(request)
+        _refuse_live_or_limit_raise(body)
+        if worker is None:
+            raise HTTPException(status_code=503, detail="worker not attached")
+        mode = str(body.get("mode") or body.get("platform_mode") or "").strip()
+        reason = str(body.get("reason") or f"set platform_mode={mode}")
+        try:
+            ctrl = await worker.set_platform_mode(mode, reason=reason)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return {"ok": True, **ctrl}
+
+    @app.post("/admin/strategies/pause")
+    async def admin_pause_strategy(
+        request: Request,
+        _: None = Depends(require_admin),
+    ) -> dict[str, Any]:
+        body = await _read_json(request)
+        _refuse_live_or_limit_raise(body)
+        if worker is None:
+            raise HTTPException(status_code=503, detail="worker not attached")
+        sid = str(body.get("strategy_id") or "").strip()
+        reason = str(body.get("reason") or f"pause {sid}")
+        try:
+            ctrl = await worker.pause_strategy(sid, reason=reason)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return {"ok": True, **ctrl}
+
+    @app.post("/admin/strategies/resume")
+    async def admin_resume_strategy(
+        request: Request,
+        _: None = Depends(require_admin),
+    ) -> dict[str, Any]:
+        body = await _read_json(request)
+        _refuse_live_or_limit_raise(body)
+        if worker is None:
+            raise HTTPException(status_code=503, detail="worker not attached")
+        sid = str(body.get("strategy_id") or "").strip()
+        reason = str(body.get("reason") or f"resume {sid}")
+        try:
+            ctrl = await worker.resume_strategy(sid, reason=reason)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return {"ok": True, **ctrl}
+
+    @app.post("/admin/retire-demo-positions")
+    async def admin_retire_demo(
+        request: Request,
+        _: None = Depends(require_admin),
+    ) -> dict[str, Any]:
+        body = await _read_json(request)
+        _refuse_live_or_limit_raise(body)
+        if worker is None:
+            raise HTTPException(status_code=503, detail="worker not attached")
+        reason = str(body.get("reason") or "retire leftover demo positions")
+        try:
+            result = await worker.retire_demo_positions(reason=reason)
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+        return {"ok": True, **result}
+
     @app.post("/admin/reset-kill-switch")
     async def reset_kill_switch(
         request: Request,
         _: None = Depends(require_admin),
     ) -> dict[str, Any]:
         """Explicit operator reset of the persisted kill switch."""
-        _ = request
+        body = await _read_json(request)
+        _refuse_live_or_limit_raise(body)
+        reason = str(body.get("reason") or "operator_reset")
         if worker is None:
             return {"ok": False, "error": "worker not attached"}
         worker.risk.reset_kill_switch()
-        await worker.ledger.set_kill_switch(False, reason="operator_reset")
+        await worker.ledger.set_kill_switch(False, reason=reason)
         state.kill_switch_active = False
         state.kill_switch_reason = None
         await worker.ledger.record_risk_event(
             "kill_switch_reset",
-            "operator reset via /admin/reset-kill-switch",
+            f"operator reset via /admin/reset-kill-switch: {reason}",
             kill_switch=False,
+        )
+        await worker.ledger.record_admin_audit(
+            action="kill_switch_release",
+            reason=reason,
+            detail={"kill_switch_active": False},
         )
         await worker._persist_worker_state()
         return {"ok": True, "kill_switch_active": False}
@@ -489,11 +704,9 @@ def create_app(state: WorkerState, worker: AutonomousWorker | None = None) -> Fa
         _: None = Depends(require_admin),
     ) -> dict[str, Any]:
         """Trip the kill switch (cloud requires ``ADMIN_API_TOKEN``)."""
-        reason = "operator_trip"
-        with suppress(Exception):
-            body = await request.json()
-            if isinstance(body, dict) and body.get("reason"):
-                reason = str(body["reason"])
+        body = await _read_json(request)
+        _refuse_live_or_limit_raise(body)
+        reason = str(body.get("reason") or "operator_trip")
         if worker is None:
             return {"ok": False, "error": "worker not attached"}
         worker.risk.trip_kill_switch()
@@ -504,6 +717,11 @@ def create_app(state: WorkerState, worker: AutonomousWorker | None = None) -> Fa
             "kill_switch",
             f"operator trip via /admin/kill-switch: {reason}",
             kill_switch=True,
+        )
+        await worker.ledger.record_admin_audit(
+            action="kill_switch_engage",
+            reason=reason,
+            detail={"kill_switch_active": True},
         )
         await worker.alerts.circuit_breaker(reason)
         await worker._persist_worker_state()

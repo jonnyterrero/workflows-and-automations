@@ -240,8 +240,18 @@ class LiveMarketFeeds:
             logger.debug("coinbase ticker failed: %s", exc)
             return None
 
+    @staticmethod
+    def _stooq_enabled() -> bool:
+        """Stooq is often 404; opt-in only so logs stay clean. Yahoo is default."""
+        return (os.getenv("STOOQ_ENABLED") or "").strip().lower() in (
+            "1",
+            "true",
+            "yes",
+            "on",
+        )
+
     async def get_equity_quote(self, symbol: str) -> VenueQuote | None:
-        """Polygon (if key) → Stooq → Yahoo public chart fallback."""
+        """Polygon (if key) → Yahoo; Stooq only when ``STOOQ_ENABLED=true``."""
         if not self.enabled:
             return None
         sym = symbol.upper().strip()
@@ -249,9 +259,10 @@ class LiveMarketFeeds:
             q = await self._polygon_prev(sym)
             if q is not None:
                 return q
-        q = await self._stooq_quote(sym)
-        if q is not None:
-            return q
+        if self._stooq_enabled():
+            q = await self._stooq_quote(sym)
+            if q is not None:
+                return q
         return await self._yahoo_quote(sym)
 
     async def _polygon_prev(self, symbol: str) -> VenueQuote | None:
@@ -507,10 +518,12 @@ class LiveMarketFeeds:
             if no is None:
                 no = min(max(Decimal("1") - yes, Decimal("0.01")), Decimal("0.99"))
             slip = Decimal("0.01")
-            self._mark_ok("polymarket", f"market {slug_or_id}")
+            # Preserve Gamma slug casing (lookups are case-sensitive).
+            market_sym = str(m.get("slug") or slug_or_id)
+            self._mark_ok("polymarket", f"market {market_sym}")
             return VenueQuote(
                 venue=Venue.PAPER,
-                symbol=str(m.get("slug") or slug_or_id).upper(),
+                symbol=market_sym,
                 asset_class=AssetClass.BINARY_EVENT,
                 bid=max(yes - slip, Decimal("0.01")),
                 ask=min(yes + slip, Decimal("0.99")),
@@ -531,14 +544,16 @@ class LiveMarketFeeds:
         """Route symbol to the appropriate public feed."""
         if not self.enabled:
             return None
-        sym = symbol.upper().strip()
+        raw = symbol.strip()
+        sym = raw.upper()
         hint = (asset_hint or "").lower()
         if hint == "crypto" or is_crypto_feed_symbol(sym):
             return await self.get_crypto_quote(sym)
-        if hint == "binary_event" or looks_like_prediction_market(sym):
+        if hint == "binary_event" or looks_like_prediction_market(raw):
             if sym.startswith("KX"):
                 return await self.get_kalshi_quote(sym)
-            return await self.get_polymarket_quote(sym)
+            # Gamma market slugs are lowercase; do not uppercase the lookup key.
+            return await self.get_polymarket_quote(raw)
         # Equities / ETFs (watchlist + common)
         if hint == "equity" or sym in DEFAULT_EQUITY_SYMBOLS or "-" not in sym:
             return await self.get_equity_quote(sym)

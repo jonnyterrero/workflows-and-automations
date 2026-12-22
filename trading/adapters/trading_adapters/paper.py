@@ -164,10 +164,14 @@ class PaperAdapter(VenueAdapter):
         key = symbol.upper()
         if self.feeds is not None and self.feeds.enabled:
             try:
-                live = await self.feeds.get_quote(key)
+                # Pass original casing — Gamma Polymarket slugs are case-sensitive.
+                live = await self.feeds.get_quote(symbol.strip())
                 if live is not None:
                     self.live_quote_hits += 1
                     self._quotes[key] = live
+                    # Also index by returned slug casing when it differs.
+                    if live.symbol and live.symbol.upper() != key:
+                        self._quotes[live.symbol.upper()] = live
                     return live
             except Exception as exc:
                 logger.debug("live feed miss for %s: %s", key, exc)

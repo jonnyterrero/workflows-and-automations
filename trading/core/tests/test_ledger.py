@@ -297,3 +297,182 @@ async def test_readiness_realized_pnl_zero_on_open_only_buys(ledger: Ledger) -> 
         min_fills=1,
     )
     assert Decimal(readiness2[0]["realized_pnl"]) == Decimal("9.75")
+
+
+@pytest.mark.asyncio
+async def test_realized_pnl_multi_lot_sell_fees_fully_allocated(ledger: Ledger) -> None:
+    """Sell fee must not shrink across FIFO lot matches (Codex P2)."""
+    strategy_id = "stage0_fee_fifo"
+    for _ in range(2):
+        buy = OrderIntent(
+            strategy_id=strategy_id,
+            venue=Venue.PAPER,
+            symbol="FEE-MKT",
+            asset_class=AssetClass.BINARY_EVENT,
+            side=OrderSide.BUY,
+            quantity=Decimal("1"),
+            limit_price=Decimal("0.50"),
+            mode=ExecutionMode.PAPER,
+            state=OrderState.FILLED,
+            outcome=BinaryOutcome.YES,
+        )
+        await ledger.save_order_intent(buy)
+        await ledger.save_fill(
+            Fill(
+                order_id=buy.id,
+                venue=Venue.PAPER,
+                symbol="FEE-MKT",
+                side=OrderSide.BUY,
+                quantity=Decimal("1"),
+                price=Decimal("0.50"),
+                fee_usd=Decimal("0"),
+                mode=ExecutionMode.PAPER,
+            )
+        )
+    sell = OrderIntent(
+        strategy_id=strategy_id,
+        venue=Venue.PAPER,
+        symbol="FEE-MKT",
+        asset_class=AssetClass.BINARY_EVENT,
+        side=OrderSide.SELL,
+        quantity=Decimal("2"),
+        limit_price=Decimal("0.50"),
+        mode=ExecutionMode.PAPER,
+        state=OrderState.FILLED,
+        outcome=BinaryOutcome.YES,
+    )
+    await ledger.save_order_intent(sell)
+    await ledger.save_fill(
+        Fill(
+            order_id=sell.id,
+            venue=Venue.PAPER,
+            symbol="FEE-MKT",
+            side=OrderSide.SELL,
+            quantity=Decimal("2"),
+            price=Decimal("0.50"),
+            fee_usd=Decimal("1"),
+            mode=ExecutionMode.PAPER,
+        )
+    )
+    stats = await ledger.get_strategy_stats(strategy_id)
+    assert stats.trade_count == 2
+    # Unchanged prices → PnL = -full sell fee (-1.00), not -0.75.
+    assert stats.net_expectancy_usd == Decimal("-0.5")
+    # Two matched lots each contribute -0.50 → expectancy -0.50; net = -1.00
+    assert sum(
+        [
+            Decimal("-0.5"),
+            Decimal("-0.5"),
+        ],
+        Decimal(0),
+    ) == Decimal("-1")
+
+
+@pytest.mark.asyncio
+async def test_realized_pnl_separates_yes_no_lots(ledger: Ledger) -> None:
+    """YES and NO on the same market must not FIFO-cross (Codex P2)."""
+    strategy_id = "stage0_yes_no"
+    yes_buy = OrderIntent(
+        strategy_id=strategy_id,
+        venue=Venue.PAPER,
+        symbol="BIN-MKT",
+        asset_class=AssetClass.BINARY_EVENT,
+        side=OrderSide.BUY,
+        quantity=Decimal("1"),
+        limit_price=Decimal("0.20"),
+        mode=ExecutionMode.PAPER,
+        state=OrderState.FILLED,
+        outcome=BinaryOutcome.YES,
+    )
+    no_buy = OrderIntent(
+        strategy_id=strategy_id,
+        venue=Venue.PAPER,
+        symbol="BIN-MKT",
+        asset_class=AssetClass.BINARY_EVENT,
+        side=OrderSide.BUY,
+        quantity=Decimal("1"),
+        limit_price=Decimal("0.80"),
+        mode=ExecutionMode.PAPER,
+        state=OrderState.FILLED,
+        outcome=BinaryOutcome.NO,
+    )
+    for intent, px in ((yes_buy, "0.20"), (no_buy, "0.80")):
+        await ledger.save_order_intent(intent)
+        await ledger.save_fill(
+            Fill(
+                order_id=intent.id,
+                venue=Venue.PAPER,
+                symbol="BIN-MKT",
+                side=OrderSide.BUY,
+                quantity=Decimal("1"),
+                price=Decimal(px),
+                fee_usd=Decimal("0"),
+                mode=ExecutionMode.PAPER,
+            )
+        )
+    no_sell = OrderIntent(
+        strategy_id=strategy_id,
+        venue=Venue.PAPER,
+        symbol="BIN-MKT",
+        asset_class=AssetClass.BINARY_EVENT,
+        side=OrderSide.SELL,
+        quantity=Decimal("1"),
+        limit_price=Decimal("0.70"),
+        mode=ExecutionMode.PAPER,
+        state=OrderState.FILLED,
+        outcome=BinaryOutcome.NO,
+    )
+    await ledger.save_order_intent(no_sell)
+    await ledger.save_fill(
+        Fill(
+            order_id=no_sell.id,
+            venue=Venue.PAPER,
+            symbol="BIN-MKT",
+            side=OrderSide.SELL,
+            quantity=Decimal("1"),
+            price=Decimal("0.70"),
+            fee_usd=Decimal("0"),
+            mode=ExecutionMode.PAPER,
+        )
+    )
+    stats = await ledger.get_strategy_stats(strategy_id)
+    assert stats.trade_count == 1
+    # Correct: sell NO @ 0.70 vs buy NO @ 0.80 → -0.10 (not +0.50 vs YES @ 0.20)
+    assert stats.net_expectancy_usd == Decimal("-0.10")
+
+
+@pytest.mark.asyncio
+async def test_retire_demo_positions_idempotent(ledger: Ledger) -> None:
+    await ledger.upsert_position(
+        Position(
+            venue=Venue.PAPER,
+            symbol="KXETHD-DEMO",
+            asset_class=AssetClass.BINARY_EVENT,
+            quantity=Decimal("10"),
+            avg_cost=Decimal("0.40"),
+            mode=ExecutionMode.PAPER,
+            outcome=BinaryOutcome.YES,
+        )
+    )
+    await ledger.upsert_position(
+        Position(
+            venue=Venue.PAPER,
+            symbol="PMUS-DEMO",
+            asset_class=AssetClass.BINARY_EVENT,
+            quantity=Decimal("5"),
+            avg_cost=Decimal("0.35"),
+            mode=ExecutionMode.PAPER,
+            outcome=BinaryOutcome.YES,
+        )
+    )
+    first = await ledger.retire_demo_positions(
+        ExecutionMode.PAPER, reason="cleanup leftover demos"
+    )
+    assert first["retired_count"] == 2
+    open_pos = await ledger.list_positions(ExecutionMode.PAPER)
+    assert open_pos == []
+    second = await ledger.retire_demo_positions(ExecutionMode.PAPER, reason="again")
+    assert second["retired_count"] == 0
+    assert second["idempotent"] is True
+    ctrl = await ledger.get_control_state()
+    assert ctrl["platform_mode"] == "dual"

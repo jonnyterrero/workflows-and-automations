@@ -32,6 +32,10 @@ DEFAULT_FEE_BPS = Decimal("0")
 DEFAULT_MIN_EDGE_PCT = Decimal("2.0")
 DEFAULT_MAX_SPREAD = Decimal("0.06")
 DEFAULT_CROSS_VENUE_MIN_EDGE_PCT = Decimal("3.0")
+# Align with Kalshi Stage 0: no penny long-shot explosion; cap vs Stage 1 $50.
+STAGE0_MIN_CONTRACT_PRICE = Decimal("0.05")
+STAGE0_MAX_CONTRACTS = Decimal("200")
+STAGE0_MAX_BUDGET_USD = Decimal("25")
 
 
 class Stage0PolymarketUSStrategy:
@@ -288,12 +292,15 @@ class Stage0PolymarketUSStrategy:
     def _size_contracts(self, equity: Decimal, price: Decimal) -> Decimal:
         if price <= 0:
             return Decimal(0)
+        if price < STAGE0_MIN_CONTRACT_PRICE:
+            return Decimal(0)
         if equity <= 0:
             return Decimal(1)
         budget = equity * self.equity_pct / Decimal("100")
-        budget = min(budget, Decimal("25"))
+        budget = min(budget, STAGE0_MAX_BUDGET_USD)
         qty = (budget / price).quantize(Decimal("1"))
-        return max(Decimal(1), qty)
+        qty = min(qty, STAGE0_MAX_CONTRACTS)
+        return max(Decimal(1), qty) if qty > 0 else Decimal(0)
 
 
 def evaluate_binary_edge(

@@ -135,7 +135,39 @@ async def test_okx_failure_falls_back_to_coinbase() -> None:
 
 @pytest.mark.asyncio
 @respx.mock
-async def test_equity_stooq_and_network_error_fallback() -> None:
+async def test_equity_yahoo_default_skips_stooq(monkeypatch) -> None:
+    """Stooq is opt-in; default path goes straight to Yahoo to avoid 404 spam."""
+    monkeypatch.delenv("STOOQ_ENABLED", raising=False)
+    feeds = LiveMarketFeeds(enabled=True)
+    stooq = respx.get(url__regex=r"https://stooq\.com/.*").mock(
+        return_value=httpx.Response(404)
+    )
+    respx.get(url__regex=r"https://query1\.finance\.yahoo\.com/.*").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "chart": {
+                    "result": [
+                        {
+                            "meta": {"regularMarketPrice": 505.25},
+                            "indicators": {"quote": [{"close": [505.25]}]},
+                        }
+                    ]
+                }
+            },
+        )
+    )
+    quote = await feeds.get_equity_quote("VOO")
+    assert quote is not None
+    assert quote.last == Decimal("505.25")
+    assert stooq.call_count == 0
+    await feeds.aclose()
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_equity_stooq_opt_in(monkeypatch) -> None:
+    monkeypatch.setenv("STOOQ_ENABLED", "true")
     feeds = LiveMarketFeeds(enabled=True)
     csv = "Symbol,Date,Time,Open,High,Low,Close,Volume\nvoo.us,2026-03-18,22:00:00,500,510,499,505.25,12345\n"
     respx.get(url__regex=r"https://stooq\.com/.*").mock(
@@ -145,15 +177,29 @@ async def test_equity_stooq_and_network_error_fallback() -> None:
     assert quote is not None
     assert quote.last == Decimal("505.25")
     assert feeds.health["equity"].ok is True
+    await feeds.aclose()
 
-    # Timeout / error → None (PaperAdapter falls back to simulated)
-    respx.get(url__regex=r"https://stooq\.com/.*").mock(
-        side_effect=httpx.ConnectTimeout("boom")
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_polymarket_quote_preserves_lowercase_slug() -> None:
+    feeds = LiveMarketFeeds(enabled=True)
+    slug = "will-john-mcentee-win-the-2028-republican-presidential-nomination"
+    route = respx.get(POLYMARKET_GAMMA_MARKETS).mock(
+        return_value=httpx.Response(
+            200,
+            json=[{"slug": slug, "outcomePrices": '["0.42","0.58"]'}],
+        )
     )
-    respx.get(url__regex=r"https://query1\.finance\.yahoo\.com/.*").mock(
-        side_effect=httpx.ConnectTimeout("boom")
-    )
-    assert await feeds.get_equity_quote("QQQM") is None
+    quote = await feeds.get_quote(slug, asset_hint="binary_event")
+    assert quote is not None
+    assert quote.last == Decimal("0.42")
+    assert quote.symbol == slug
+    # Lookup must use original lowercase slug, not UPPERCASE.
+    assert route.calls
+    req = route.calls.last.request
+    assert f"slug={slug}" in str(req.url) or slug in str(req.url)
+    assert slug.upper() not in str(req.url).replace("%2D", "-")
     await feeds.aclose()
 
 

@@ -260,6 +260,34 @@ class WorkerStateRow(Base):
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
 
 
+class ControlStateRow(Base):
+    """Singleton platform control: mode + paused strategies (survives cold boots)."""
+
+    __tablename__ = "control_state"
+
+    id: Mapped[int] = mapped_column(primary_key=True)  # always 1
+    platform_mode: Mapped[str] = mapped_column(String(32), nullable=False, default="dual")
+    paused_strategies_json: Mapped[str] = mapped_column(Text, nullable=False, default="[]")
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+
+
+class AdminAuditRow(Base):
+    """Immutable audit trail for authenticated commander / admin actions."""
+
+    __tablename__ = "admin_audit_log"
+    __table_args__ = (Index("ix_admin_audit_created_at", "created_at"),)
+
+    id: Mapped[int] = mapped_column(primary_key=True, autoincrement=True)
+    actor: Mapped[str] = mapped_column(String(64), nullable=False, default="admin")
+    action: Mapped[str] = mapped_column(String(64), nullable=False)
+    reason: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    detail_json: Mapped[str | None] = mapped_column(Text, nullable=True)
+    ok: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+
+
 class TradeSetupRow(Base):
     """Persisted Trade Helper setups (decision-support only — never auto-executed)."""
 
@@ -440,7 +468,17 @@ class Ledger:
             existing = await session.get(KillSwitchStateRow, 1)
             if existing is None:
                 session.add(KillSwitchStateRow(id=1, active=False))
-                await session.commit()
+            control = await session.get(ControlStateRow, 1)
+            if control is None:
+                session.add(
+                    ControlStateRow(
+                        id=1,
+                        platform_mode="dual",
+                        paused_strategies_json="[]",
+                        updated_at=datetime.now(UTC),
+                    )
+                )
+            await session.commit()
 
     async def dispose(self) -> None:
         await self._engine.dispose()
@@ -752,10 +790,12 @@ class Ledger:
 
             # Realized P&L only from closed/matched sells (FIFO). Open buys alone
             # must not look like negative expectancy (cash outlay ≠ realized loss).
+            # Lot key includes outcome so YES/NO inventories never cross-match.
             lots: dict[str, list[list[Decimal]]] = {}
             closed_pnls: list[Decimal] = []
-            for fill, _intent in rows:
-                key = f"{fill.venue}:{fill.symbol}"
+            for fill, intent in rows:
+                outcome = (intent.outcome or "").strip().lower()
+                key = f"{fill.venue}:{fill.symbol}:{outcome}"
                 qty = Decimal(fill.quantity)
                 price = Decimal(fill.price)
                 fee = Decimal(fill.fee_usd or 0)
@@ -764,19 +804,19 @@ class Ledger:
                     continue
                 # SELL: match against open buy lots
                 remaining = qty
-                sell_fee_left = fee
                 while remaining > 0 and lots.get(key):
                     lot_qty, lot_price, lot_fee = lots[key][0]
                     matched = min(remaining, lot_qty)
+                    # Allocate sell fee against the *original* sell fee total so
+                    # multi-lot matches do not undercount (frac * shrinking remainder).
                     frac = matched / qty if qty else Decimal("0")
                     lot_frac = matched / lot_qty if lot_qty else Decimal("0")
-                    matched_sell_fee = sell_fee_left * frac if qty else Decimal("0")
+                    matched_sell_fee = fee * frac if qty else Decimal("0")
                     matched_buy_fee = lot_fee * lot_frac
                     closed_pnls.append(
                         matched * (price - lot_price) - matched_sell_fee - matched_buy_fee
                     )
                     remaining -= matched
-                    sell_fee_left -= matched_sell_fee
                     lot_qty -= matched
                     if lot_qty <= 0:
                         lots[key].pop(0)
@@ -1054,6 +1094,203 @@ class Ledger:
                 "mode": snap.mode,
                 "captured_at": snap.captured_at.isoformat() if snap.captured_at else None,
             }
+
+    async def list_equity_snapshots(
+        self,
+        mode: ExecutionMode,
+        *,
+        limit: int = 100,
+    ) -> list[dict[str, Any]]:
+        """Chronological equity curve points (oldest → newest) for dashboard charts."""
+        limit = max(1, min(int(limit), 500))
+        async with self._session_factory() as session:
+            rows = (
+                await session.execute(
+                    select(EquitySnapshotRow)
+                    .where(EquitySnapshotRow.mode == mode.value)
+                    .order_by(EquitySnapshotRow.captured_at.desc())
+                    .limit(limit)
+                )
+            ).scalars().all()
+        out = [
+            {
+                "equity_usd": str(Decimal(r.equity_usd)),
+                "peak_equity_usd": str(Decimal(r.peak_equity_usd)),
+                "cash_usd": str(Decimal(r.cash_usd)),
+                "daily_pnl_usd": str(Decimal(r.daily_pnl_usd)),
+                "mode": r.mode,
+                "captured_at": r.captured_at.isoformat() if r.captured_at else None,
+            }
+            for r in reversed(rows)
+        ]
+        return out
+
+    async def get_control_state(self) -> dict[str, Any]:
+        """Platform mode + paused strategies singleton."""
+        import json
+
+        async with self._session_factory() as session:
+            row = await session.get(ControlStateRow, 1)
+            if row is None:
+                return {"platform_mode": "dual", "paused_strategies": []}
+            try:
+                paused = json.loads(row.paused_strategies_json or "[]")
+            except Exception:
+                paused = []
+            if not isinstance(paused, list):
+                paused = []
+            return {
+                "platform_mode": row.platform_mode or "dual",
+                "paused_strategies": [str(s) for s in paused],
+                "updated_at": row.updated_at.isoformat() if row.updated_at else None,
+            }
+
+    async def upsert_control_state(
+        self,
+        *,
+        platform_mode: str | None = None,
+        paused_strategies: list[str] | None = None,
+    ) -> dict[str, Any]:
+        """Update control_state fields that are provided; return the new snapshot."""
+        import json
+
+        now = datetime.now(UTC)
+        async with self._session_factory() as session:
+            row = await session.get(ControlStateRow, 1)
+            if row is None:
+                row = ControlStateRow(
+                    id=1,
+                    platform_mode="dual",
+                    paused_strategies_json="[]",
+                    updated_at=now,
+                )
+                session.add(row)
+            if platform_mode is not None:
+                row.platform_mode = platform_mode
+            if paused_strategies is not None:
+                row.paused_strategies_json = json.dumps(
+                    sorted({str(s).strip() for s in paused_strategies if str(s).strip()})
+                )
+            row.updated_at = now
+            await session.commit()
+            try:
+                paused = json.loads(row.paused_strategies_json or "[]")
+            except Exception:
+                paused = []
+            return {
+                "platform_mode": row.platform_mode,
+                "paused_strategies": list(paused),
+                "updated_at": row.updated_at.isoformat(),
+            }
+
+    async def record_admin_audit(
+        self,
+        *,
+        action: str,
+        reason: str = "",
+        actor: str = "admin",
+        detail: dict[str, Any] | None = None,
+        ok: bool = True,
+    ) -> dict[str, Any]:
+        """Append an admin audit row; never deletes history."""
+        async with self._session_factory() as session:
+            row = AdminAuditRow(
+                actor=actor[:64],
+                action=action[:64],
+                reason=(reason or "")[:2000],
+                detail_json=_json_dumps(detail),
+                ok=bool(ok),
+                created_at=datetime.now(UTC),
+            )
+            session.add(row)
+            await session.commit()
+            return {
+                "id": row.id,
+                "actor": row.actor,
+                "action": row.action,
+                "reason": row.reason,
+                "detail": detail or {},
+                "ok": row.ok,
+                "created_at": row.created_at.isoformat() if row.created_at else None,
+            }
+
+    async def list_admin_audit(self, *, limit: int = 50) -> list[dict[str, Any]]:
+        limit = max(1, min(int(limit), 200))
+        async with self._session_factory() as session:
+            rows = (
+                await session.execute(
+                    select(AdminAuditRow)
+                    .order_by(AdminAuditRow.created_at.desc())
+                    .limit(limit)
+                )
+            ).scalars().all()
+        return [
+            {
+                "id": r.id,
+                "actor": r.actor,
+                "action": r.action,
+                "reason": r.reason,
+                "detail": _json_loads(r.detail_json),
+                "ok": r.ok,
+                "created_at": r.created_at.isoformat() if r.created_at else None,
+            }
+            for r in rows
+        ]
+
+    async def retire_demo_positions(
+        self,
+        mode: ExecutionMode,
+        *,
+        reason: str = "retire_demo",
+        symbols: list[str] | None = None,
+    ) -> dict[str, Any]:
+        """Zero open ``*-DEMO`` paper positions idempotently; keep fill history.
+
+        Does not delete ledger rows or fills — sets quantity to 0 so they fall
+        out of ``list_positions`` (open filter) while history remains.
+        """
+        demo_defaults = {"KXETHD-DEMO", "PMUS-DEMO"}
+        wanted = {s.strip().upper() for s in (symbols or []) if s and s.strip()}
+        retired: list[dict[str, Any]] = []
+        async with self._session_factory() as session:
+            stmt = select(PositionRow).where(
+                PositionRow.mode == mode.value,
+                PositionRow.quantity != 0,
+            )
+            rows = (await session.execute(stmt)).scalars().all()
+            now = datetime.now(UTC)
+            for row in rows:
+                sym = (row.symbol or "").upper()
+                is_demo = sym.endswith("-DEMO") or sym in demo_defaults
+                if wanted and sym not in wanted:
+                    continue
+                if not is_demo:
+                    continue
+                retired.append(
+                    {
+                        "venue": row.venue,
+                        "symbol": row.symbol,
+                        "outcome": row.outcome,
+                        "quantity_before": str(Decimal(row.quantity)),
+                        "avg_cost": str(Decimal(row.avg_cost)),
+                    }
+                )
+                meta = _json_loads(row.metadata_json)
+                meta["retired"] = True
+                meta["retire_reason"] = reason
+                meta["retired_at"] = now.isoformat()
+                row.quantity = Decimal("0")
+                row.market_value = Decimal("0")
+                row.unrealized_pnl = Decimal("0")
+                row.updated_at = now
+                row.metadata_json = _json_dumps(meta)
+            await session.commit()
+        return {
+            "retired_count": len(retired),
+            "positions": retired,
+            "reason": reason,
+            "idempotent": len(retired) == 0,
+        }
 
     async def derive_paper_cash_from_positions(
         self,

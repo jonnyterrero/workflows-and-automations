@@ -57,6 +57,33 @@ def _normalize_crypto(symbol: str) -> str:
     return s
 
 
+def is_crypto_feed_symbol(symbol: str) -> bool:
+    """True only for real crypto pairs (BTC-USD, ETH-USDT, …) — never event slugs."""
+    s = symbol.upper().strip()
+    base = _normalize_crypto(s)
+    if base in DEFAULT_CRYPTO_SYMBOLS:
+        return True
+    # Explicit short pair form only (reject WILL-CHINA-INVADE-…-USDT style garbage).
+    for suffix in ("-USD", "-USDT", "-USDC", "/USD", "/USDT"):
+        if s.endswith(suffix):
+            root = s[: -len(suffix)]
+            return root in DEFAULT_CRYPTO_SYMBOLS or (
+                1 <= len(root) <= 10 and root.isalpha()
+            )
+    return False
+
+
+def looks_like_prediction_market(symbol: str) -> bool:
+    """Heuristic: Kalshi tickers / Polymarket slugs must not hit OKX/Coinbase."""
+    s = symbol.upper().strip()
+    if s.startswith(("KX", "PMUS", "PM-")):
+        return True
+    # Long hyphenated Polymarket-style slugs
+    if "-" in s and (len(s) > 20 or s.count("-") >= 3):
+        return True
+    return False
+
+
 @dataclass
 class FeedHealth:
     name: str
@@ -137,6 +164,9 @@ class LiveMarketFeeds:
     async def get_crypto_quote(self, symbol: str) -> VenueQuote | None:
         """OKX public ticker with Coinbase public fallback."""
         if not self.enabled:
+            return None
+        if not is_crypto_feed_symbol(symbol):
+            # Never query OKX/Coinbase for prediction-market event slugs.
             return None
         base = _normalize_crypto(symbol)
         okx = await self._okx_ticker(f"{base}-USDT")
@@ -373,21 +403,21 @@ class LiveMarketFeeds:
                 self._mark_err("kalshi", f"no market {ticker}")
                 return None
             m = markets[0]
-            # Kalshi prices are in cents (0-100); normalize to 0.01-0.99 dollars
-            yes_bid = _dec(m.get("yes_bid"))
-            yes_ask = _dec(m.get("yes_ask"))
-            last = _dec(m.get("last_price"))
-            def _cents_to_dollar(v: Decimal | None) -> Decimal | None:
-                if v is None:
-                    return None
-                # Some payloads already 0-1; if > 1 treat as cents
-                if v > 1:
-                    v = v / Decimal("100")
-                return min(max(v, Decimal("0.01")), Decimal("0.99"))
 
-            yb = _cents_to_dollar(yes_bid)
-            ya = _cents_to_dollar(yes_ask)
-            lt = _cents_to_dollar(last) or yb or ya
+            def _kalshi_price(dollar_key: str, cent_key: str) -> Decimal | None:
+                dollars = _dec(m.get(dollar_key))
+                if dollars is not None:
+                    return min(max(dollars, Decimal("0.01")), Decimal("0.99"))
+                cents = _dec(m.get(cent_key))
+                if cents is None:
+                    return None
+                if cents > 1:
+                    cents = cents / Decimal("100")
+                return min(max(cents, Decimal("0.01")), Decimal("0.99"))
+
+            yb = _kalshi_price("yes_bid_dollars", "yes_bid")
+            ya = _kalshi_price("yes_ask_dollars", "yes_ask")
+            lt = _kalshi_price("last_price_dollars", "last_price") or yb or ya
             if lt is None:
                 return None
             self._mark_ok("kalshi", f"ticker {ticker}")
@@ -503,17 +533,14 @@ class LiveMarketFeeds:
             return None
         sym = symbol.upper().strip()
         hint = (asset_hint or "").lower()
-        if hint == "crypto" or _normalize_crypto(sym) in DEFAULT_CRYPTO_SYMBOLS:
+        if hint == "crypto" or is_crypto_feed_symbol(sym):
             return await self.get_crypto_quote(sym)
-        if hint == "binary_event" or sym.startswith(("KX", "PMUS", "PM-")):
+        if hint == "binary_event" or looks_like_prediction_market(sym):
             if sym.startswith("KX"):
                 return await self.get_kalshi_quote(sym)
             return await self.get_polymarket_quote(sym)
         # Equities / ETFs (watchlist + common)
         if hint == "equity" or sym in DEFAULT_EQUITY_SYMBOLS or "-" not in sym:
             return await self.get_equity_quote(sym)
-        # Fallback: try crypto then equity
-        q = await self.get_crypto_quote(sym)
-        if q is not None:
-            return q
-        return await self.get_equity_quote(sym)
+        # Unknown hyphenated symbols are not crypto — do not hit OKX/Coinbase.
+        return None

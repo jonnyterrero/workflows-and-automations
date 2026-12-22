@@ -127,11 +127,17 @@ class Stage0KalshiStrategy:
         except Exception:
             return list(self.symbols) or list(DEFAULT_PAPER_MARKETS)
         markets = data.get("markets") or []
-        tickers = [
-            str(m.get("ticker"))
-            for m in markets
-            if m.get("ticker") and str(m.get("status", "open")).lower() in ("open", "active")
-        ]
+        tickers: list[str] = []
+        for m in markets:
+            if not isinstance(m, dict) or not m.get("ticker"):
+                continue
+            if str(m.get("status", "open")).lower() not in ("open", "active"):
+                continue
+            ticker = str(m.get("ticker")).upper()
+            # Skip multivariate combos that dominate the open page.
+            if ticker.startswith("KXMVE") or m.get("mve_collection_ticker"):
+                continue
+            tickers.append(ticker)
         return tickers[:20] or list(self.symbols) or list(DEFAULT_PAPER_MARKETS)
 
     def _evaluate_quote(

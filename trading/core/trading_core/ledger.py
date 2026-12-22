@@ -21,6 +21,7 @@ from sqlalchemy import (
     event,
     func,
     select,
+    text,
     update,
 )
 from sqlalchemy.engine import URL, make_url
@@ -115,7 +116,7 @@ class OrderIntentRow(Base):
     id: Mapped[str] = mapped_column(String(36), primary_key=True)
     strategy_id: Mapped[str] = mapped_column(String(128), nullable=False)
     venue: Mapped[str] = mapped_column(String(32), nullable=False)
-    symbol: Mapped[str] = mapped_column(String(64), nullable=False)
+    symbol: Mapped[str] = mapped_column(String(256), nullable=False)
     asset_class: Mapped[str] = mapped_column(String(32), nullable=False)
     side: Mapped[str] = mapped_column(String(8), nullable=False)
     quantity: Mapped[Decimal] = mapped_column(Numeric(24, 10), nullable=False)
@@ -146,7 +147,7 @@ class FillRow(Base):
     id: Mapped[str] = mapped_column(String(36), primary_key=True)
     order_id: Mapped[str] = mapped_column(String(36), nullable=False)
     venue: Mapped[str] = mapped_column(String(32), nullable=False)
-    symbol: Mapped[str] = mapped_column(String(64), nullable=False)
+    symbol: Mapped[str] = mapped_column(String(256), nullable=False)
     side: Mapped[str] = mapped_column(String(8), nullable=False)
     quantity: Mapped[Decimal] = mapped_column(Numeric(24, 10), nullable=False)
     price: Mapped[Decimal] = mapped_column(Numeric(24, 10), nullable=False)
@@ -165,7 +166,7 @@ class PositionRow(Base):
 
     id: Mapped[int] = mapped_column(primary_key=True, autoincrement=True)
     venue: Mapped[str] = mapped_column(String(32), nullable=False)
-    symbol: Mapped[str] = mapped_column(String(64), nullable=False)
+    symbol: Mapped[str] = mapped_column(String(256), nullable=False)
     asset_class: Mapped[str] = mapped_column(String(32), nullable=False)
     quantity: Mapped[Decimal] = mapped_column(Numeric(24, 10), nullable=False)
     avg_cost: Mapped[Decimal] = mapped_column(Numeric(24, 10), nullable=False)
@@ -270,7 +271,7 @@ class TradeSetupRow(Base):
 
     setup_id: Mapped[str] = mapped_column(String(36), primary_key=True)
     venue: Mapped[str] = mapped_column(String(32), nullable=False)
-    symbol: Mapped[str] = mapped_column(String(64), nullable=False)
+    symbol: Mapped[str] = mapped_column(String(256), nullable=False)
     direction: Mapped[str] = mapped_column(String(8), nullable=False)
     thesis: Mapped[str] = mapped_column(Text, nullable=False, default="")
     entry: Mapped[Decimal] = mapped_column(Numeric(24, 10), nullable=False)
@@ -298,7 +299,7 @@ class IntelSnapshotRow(Base):
     id: Mapped[int] = mapped_column(primary_key=True, autoincrement=True)
     batch_id: Mapped[str] = mapped_column(String(36), nullable=False)
     venue: Mapped[str] = mapped_column(String(32), nullable=False)
-    market_id: Mapped[str] = mapped_column(String(128), nullable=False)
+    market_id: Mapped[str] = mapped_column(String(256), nullable=False)
     slug: Mapped[str | None] = mapped_column(String(256), nullable=True)
     ticker: Mapped[str | None] = mapped_column(String(128), nullable=True)
     question: Mapped[str] = mapped_column(Text, nullable=False, default="")
@@ -310,6 +311,47 @@ class IntelSnapshotRow(Base):
     liquidity: Mapped[Decimal | None] = mapped_column(Numeric(24, 10), nullable=True)
     delta_prob: Mapped[Decimal | None] = mapped_column(Numeric(24, 10), nullable=True)
     captured_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+
+
+# Columns that must accept Polymarket/Kalshi market identifiers (65–150+ chars).
+_SYMBOL_WIDEN_TARGETS: tuple[tuple[str, str], ...] = (
+    ("trade_setups", "symbol"),
+    ("order_intents", "symbol"),
+    ("fills", "symbol"),
+    ("positions", "symbol"),
+    ("intel_snapshots", "market_id"),
+)
+
+
+async def _widen_symbol_columns_postgres(conn: Any) -> None:
+    """Idempotent VARCHAR(256) widen for existing Neon/Postgres deployments."""
+    for table, column in _SYMBOL_WIDEN_TARGETS:
+        # Identifiers come from the hardcoded allow-list above — not user input.
+        await conn.execute(
+            text(
+                f"""
+                DO $$
+                BEGIN
+                  IF EXISTS (
+                    SELECT 1
+                    FROM information_schema.columns
+                    WHERE table_schema = current_schema()
+                      AND table_name = '{table}'
+                      AND column_name = '{column}'
+                      AND data_type IN ('character varying', 'varchar')
+                      AND character_maximum_length IS NOT NULL
+                      AND character_maximum_length < 256
+                  ) THEN
+                    ALTER TABLE {table} ALTER COLUMN {column} TYPE VARCHAR(256);
+                  END IF;
+                EXCEPTION
+                  WHEN undefined_table THEN NULL;
+                  WHEN undefined_column THEN NULL;
+                  WHEN others THEN NULL;
+                END $$;
+                """
+            )
+        )
 
 
 def _json_dumps(data: dict[str, Any] | None) -> str | None:
@@ -390,6 +432,10 @@ class Ledger:
     async def create_tables(self) -> None:
         async with self._engine.begin() as conn:
             await conn.run_sync(Base.metadata.create_all)
+            # Existing Neon DBs may still have VARCHAR(64) from earlier deploys;
+            # widen idempotently so Polymarket slugs (65–150+ chars) persist.
+            if conn.dialect.name == "postgresql":
+                await _widen_symbol_columns_postgres(conn)
         async with self._session_factory() as session:
             existing = await session.get(KillSwitchStateRow, 1)
             if existing is None:
@@ -698,21 +744,48 @@ class Ledger:
                 select(FillRow, OrderIntentRow)
                 .join(OrderIntentRow, FillRow.order_id == OrderIntentRow.id)
                 .where(OrderIntentRow.strategy_id == strategy_id)
+                .order_by(FillRow.filled_at.asc())
             )
             rows = (await session.execute(fill_stmt)).all()
             if not rows:
                 return StrategyStats()
 
-            # Rough expectancy: sum signed notional - fees over closed fills (buy negative cash)
-            pnls: list[Decimal] = []
+            # Realized P&L only from closed/matched sells (FIFO). Open buys alone
+            # must not look like negative expectancy (cash outlay ≠ realized loss).
+            lots: dict[str, list[list[Decimal]]] = {}
+            closed_pnls: list[Decimal] = []
             for fill, _intent in rows:
-                signed = fill.quantity * fill.price
+                key = f"{fill.venue}:{fill.symbol}"
+                qty = Decimal(fill.quantity)
+                price = Decimal(fill.price)
+                fee = Decimal(fill.fee_usd or 0)
                 if fill.side == OrderSide.BUY.value:
-                    pnls.append(-(signed + fill.fee_usd))
-                else:
-                    pnls.append(signed - fill.fee_usd)
-            trade_count = len(pnls)
-            net = sum(pnls, Decimal("0"))
+                    lots.setdefault(key, []).append([qty, price, fee])
+                    continue
+                # SELL: match against open buy lots
+                remaining = qty
+                sell_fee_left = fee
+                while remaining > 0 and lots.get(key):
+                    lot_qty, lot_price, lot_fee = lots[key][0]
+                    matched = min(remaining, lot_qty)
+                    frac = matched / qty if qty else Decimal("0")
+                    lot_frac = matched / lot_qty if lot_qty else Decimal("0")
+                    matched_sell_fee = sell_fee_left * frac if qty else Decimal("0")
+                    matched_buy_fee = lot_fee * lot_frac
+                    closed_pnls.append(
+                        matched * (price - lot_price) - matched_sell_fee - matched_buy_fee
+                    )
+                    remaining -= matched
+                    sell_fee_left -= matched_sell_fee
+                    lot_qty -= matched
+                    if lot_qty <= 0:
+                        lots[key].pop(0)
+                    else:
+                        lots[key][0][0] = lot_qty
+                        lots[key][0][2] = lot_fee - matched_buy_fee
+
+            trade_count = len(closed_pnls)
+            net = sum(closed_pnls, Decimal("0"))
             expectancy = net / trade_count if trade_count else Decimal("0")
             return StrategyStats(
                 trade_count=trade_count,
@@ -1146,6 +1219,7 @@ class Ledger:
             if kill_switch_active:
                 blockers.append("kill switch active")
 
+            # Closed-trade realized only (open buy notionals are unrealized cash).
             realized = (
                 stats.net_expectancy_usd * Decimal(stats.trade_count)
                 if stats.trade_count
@@ -1159,6 +1233,7 @@ class Ledger:
                     "intents_total": int(intent_count),
                     "fills_total": int(fill_count),
                     "realized_pnl": str(realized),
+                    "closed_trades": int(stats.trade_count),
                     "expectancy_usd": str(stats.net_expectancy_usd),
                     "max_drawdown_pct": str(dd),
                     "ready_for_live": len(blockers) == 0,

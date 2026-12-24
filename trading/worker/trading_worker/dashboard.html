@@ -1067,7 +1067,33 @@
         intelCards.innerHTML = `<div class="hint">No intel snapshots yet</div>`;
         return;
       }
-      const rows = movers.length ? movers : snaps.slice(0, 8);
+      // All view: interleave platforms so one venue cannot dominate the first page.
+      const pool = movers.length ? movers : snaps;
+      let rows;
+      if (platform === "all") {
+        const buckets = {};
+        pool.forEach(r => {
+          const key = r.platform || r.venue || "other";
+          (buckets[key] = buckets[key] || []).push(r);
+        });
+        const keys = Object.keys(buckets);
+        rows = [];
+        let i = 0;
+        while (rows.length < 8) {
+          let added = false;
+          for (const k of keys) {
+            if (buckets[k][i]) {
+              rows.push(buckets[k][i]);
+              added = true;
+              if (rows.length >= 8) break;
+            }
+          }
+          if (!added) break;
+          i += 1;
+        }
+      } else {
+        rows = pool.slice(0, 8);
+      }
       intelRows.innerHTML = rows.map(m => {
         const slug = m.symbol_or_slug || m.slug || m.ticker || "";
         const title = m.question || m.title || "";

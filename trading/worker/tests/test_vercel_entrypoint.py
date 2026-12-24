@@ -77,6 +77,7 @@ async def test_dashboard_and_read_endpoints(vercel_env) -> None:
             "/intel",
             "/trade-helper",
             "/readiness",
+            "/platforms",
         ):
             resp = await client.get(path)
             assert resp.status_code == 200, path

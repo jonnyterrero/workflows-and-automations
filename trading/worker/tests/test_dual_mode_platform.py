@@ -349,8 +349,19 @@ async def test_dashboard_html_dual_mode_sections(shared_db) -> None:
         assert "/trade-helper" in html
         assert "/readiness" in html
         assert "/equity" in html
+        assert 'data-platform="all"' in html
+        assert 'data-platform="kalshi"' in html
+        assert 'id="platform-summary"' in html
+        assert "/platforms" in html
 
-        for path in ("/trade-helper", "/readiness", "/status", "/positions", "/intents"):
+        for path in (
+            "/trade-helper",
+            "/readiness",
+            "/status",
+            "/positions",
+            "/intents",
+            "/platforms",
+        ):
             resp = await client.get(path)
             assert resp.status_code == 200, path
 

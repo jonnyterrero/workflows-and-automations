@@ -14,11 +14,82 @@ from fastapi import Depends, FastAPI, HTTPException, Query, Request
 from fastapi.responses import HTMLResponse, Response
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 
+from trading_worker.platform_attr import (
+    PLATFORM_IDS,
+    PLATFORM_LABELS,
+    STRATEGY_TO_PLATFORM,
+    enrich_row,
+    filter_feeds_for_platform,
+    platform_live_flag,
+)
+
 if TYPE_CHECKING:
     from trading_worker.runner import AutonomousWorker, WorkerState
 
 _bearer = HTTPBearer(auto_error=False)
 _DASHBOARD_PATH = Path(__file__).with_name("dashboard.html")
+
+
+def _filter_platform(rows: list[dict[str, Any]], platform: str | None) -> list[dict[str, Any]]:
+    if not platform or platform == "all":
+        return rows
+    return [r for r in rows if r.get("platform") == platform]
+
+
+def _platform_summary(
+    *,
+    platform: str,
+    positions: list[dict[str, Any]],
+    readiness_rows: list[dict[str, Any]],
+    feed_health: dict[str, Any],
+    venue_live_flags: dict[str, Any],
+    strategy_errors: dict[str, Any],
+) -> dict[str, Any]:
+    """Per-platform view stats. No per-platform risk limits or live toggles."""
+    plat_pos = [p for p in positions if p.get("platform") == platform]
+    exposure = Decimal("0")
+    unrealized = Decimal("0")
+    for p in plat_pos:
+        try:
+            mv = Decimal(str(p.get("market_value") or 0))
+        except Exception:
+            mv = Decimal("0")
+        exposure += abs(mv)
+        try:
+            qty = Decimal(str(p.get("quantity") or 0))
+            avg = Decimal(str(p.get("avg_cost") or 0))
+            unrealized += mv - (qty * avg)
+        except Exception:
+            pass
+    plat_ready = [r for r in readiness_rows if r.get("platform") == platform]
+    realized = Decimal("0")
+    for r in plat_ready:
+        try:
+            realized += Decimal(str(r.get("realized_pnl") or 0))
+        except Exception:
+            pass
+    strategies = {
+        sid: STRATEGY_TO_PLATFORM.get(sid)
+        for sid in STRATEGY_TO_PLATFORM
+        if STRATEGY_TO_PLATFORM.get(sid) == platform
+    }
+    return {
+        "platform": platform,
+        "label": PLATFORM_LABELS.get(platform, platform),
+        "open_positions": len(plat_pos),
+        "exposure_usd": str(exposure),
+        "realized_pnl_usd": str(realized),
+        "unrealized_pnl_usd": str(unrealized),
+        "feed_health": filter_feeds_for_platform(feed_health, platform),
+        "strategies": plat_ready,
+        "strategy_ids": list(strategies.keys()),
+        "strategy_errors": {
+            k: v for k, v in strategy_errors.items() if STRATEGY_TO_PLATFORM.get(k) == platform
+        },
+        # Visibility only — live stays false in paper; never a per-platform toggle.
+        "live": platform_live_flag(venue_live_flags, platform),
+        "live_locked": True,
+    }
 
 
 def create_app(state: WorkerState, worker: AutonomousWorker | None = None) -> FastAPI:
@@ -141,11 +212,13 @@ def create_app(state: WorkerState, worker: AutonomousWorker | None = None) -> Fa
             "disclaimer": "PAPER MODE / analysis only, not financial advice.",
         }
 
-    @app.get("/positions")
-    async def positions() -> dict[str, Any]:
+    async def _positions_payload(platform: str | None = None) -> dict[str, Any]:
         if worker is None:
-            return {"positions": []}
+            return {"positions": [], "unattributed": 0, "source": "none", "platform": platform or "all"}
         rows = await worker.ledger.list_positions(worker.settings.execution_mode)
+        strategy_by_symbol = await worker.ledger.latest_strategy_by_symbol(
+            worker.settings.execution_mode
+        )
         # Prefer live adapter positions when available
         live: list[dict[str, Any]] = []
         for adapter in worker.adapters_by_venue.values():
@@ -155,15 +228,41 @@ def create_app(state: WorkerState, worker: AutonomousWorker | None = None) -> Fa
             except Exception:
                 continue
         ledger_rows = [p.model_dump(mode="json") for p in rows]
-        return {"positions": live or ledger_rows, "source": "adapter" if live else "ledger"}
-
-    @app.get("/intents")
-    async def intents(limit: int = Query(20, ge=1, le=100)) -> dict[str, Any]:
-        if worker is None:
-            return {"intents": []}
-        rows = await worker.ledger.list_recent_orders(limit)
+        raw = live or ledger_rows
+        enriched: list[dict[str, Any]] = []
+        for row in raw:
+            sym = str(row.get("symbol") or "")
+            sid = strategy_by_symbol.get(sym.upper()) or row.get("strategy_id")
+            enriched.append(
+                enrich_row(
+                    {**row, "strategy_id": sid} if sid else row,
+                    strategy_id=str(sid) if sid else None,
+                )
+            )
+        filtered = _filter_platform(enriched, platform)
+        unattributed = sum(1 for r in filtered if r.get("platform") == "unattributed")
         return {
-            "intents": [
+            "positions": filtered,
+            "source": "adapter" if live else "ledger",
+            "platform": platform or "all",
+            "unattributed": unattributed,
+        }
+
+    @app.get("/positions")
+    async def positions(
+        platform: str | None = Query(None, description="Filter: all|kalshi|polymarket_us|okx_us|public"),
+    ) -> dict[str, Any]:
+        return await _positions_payload(platform)
+
+    async def _intents_payload(
+        limit: int = 20,
+        platform: str | None = None,
+    ) -> dict[str, Any]:
+        if worker is None:
+            return {"intents": [], "platform": platform or "all"}
+        rows = await worker.ledger.list_recent_orders(limit)
+        enriched = [
+            enrich_row(
                 {
                     "id": r.id,
                     "strategy_id": r.strategy_id,
@@ -178,9 +277,20 @@ def create_app(state: WorkerState, worker: AutonomousWorker | None = None) -> Fa
                     "outcome": r.outcome.value if r.outcome else None,
                     "created_at": r.created_at.isoformat(),
                 }
-                for r in rows
-            ]
+            )
+            for r in rows
+        ]
+        return {
+            "intents": _filter_platform(enriched, platform),
+            "platform": platform or "all",
         }
+
+    @app.get("/intents")
+    async def intents(
+        limit: int = Query(20, ge=1, le=100),
+        platform: str | None = Query(None),
+    ) -> dict[str, Any]:
+        return await _intents_payload(limit=limit, platform=platform)
 
     @app.get("/risk")
     async def risk() -> dict[str, Any]:
@@ -209,17 +319,12 @@ def create_app(state: WorkerState, worker: AutonomousWorker | None = None) -> Fa
             state.daily_pnl_usd = portfolio_daily
             state.drawdown_pct = drawdown
 
-        # Attach venue context to graduation rows for the dashboard.
-        strategy_venue = {
-            "stage0_kalshi": "kalshi",
-            "stage0_okx_crypto": "okx_us",
-            "stage0_polymarket_us": "polymarket_us",
-            "stage0_public_rebalance": "public",
-            "stage0_demo": "paper",
-        }
+        # Attach venue/platform context to graduation rows for the dashboard.
         for row in graduation:
             sid = str(row.get("strategy_id") or "")
-            row["venue"] = strategy_venue.get(sid, "unknown")
+            plat = STRATEGY_TO_PLATFORM.get(sid)
+            row["venue"] = plat or ("paper" if sid == "stage0_demo" else "unknown")
+            row["platform"] = plat or ("demo" if sid == "stage0_demo" else "unattributed")
 
         return {
             "kill_switch": {
@@ -294,15 +399,13 @@ def create_app(state: WorkerState, worker: AutonomousWorker | None = None) -> Fa
             "count": len(records),
         }
 
-    @app.get("/trade-helper")
-    async def trade_helper(
-        refresh: bool = Query(False),
-        limit: int = Query(20, ge=1, le=50),
+    async def _trade_helper_payload(
+        *,
+        refresh: bool = False,
+        limit: int = 20,
+        platform: str | None = None,
     ) -> dict[str, Any]:
-        """Latest Trade Helper setups (decision-support only; never places orders).
-
-        ``?refresh=true`` generates fresh setups on demand (cooldown-guarded).
-        """
+        """Latest Trade Helper setups (decision-support only; never places orders)."""
         empty: dict[str, Any] = {
             "enabled": False,
             "setups": [],
@@ -339,21 +442,33 @@ def create_app(state: WorkerState, worker: AutonomousWorker | None = None) -> Fa
             if not setups and worker.trade_helper.last_setups:
                 setups = [s.to_dict() for s in worker.trade_helper.last_setups[:limit]]
 
+        enriched = [enrich_row(s, kind="helper") for s in setups[:limit]]
         return {
             "enabled": live_on,
-            "setups": setups[:limit],
+            "setups": _filter_platform(enriched, platform),
             "batch_id": worker.trade_helper.last_batch_id
-            or (setups[0].get("batch_id") if setups else None),
+            or (enriched[0].get("batch_id") if enriched else None),
             "refreshed": refreshed,
             "cooldown_remaining_seconds": round(
                 worker.trade_helper.cooldown_remaining(), 1
             ),
             "errors": errors or list(worker.trade_helper.last_errors),
+            "platform": platform or "all",
             "note": "Decision-support only. Never places orders. Leverage off.",
         }
 
-    @app.get("/readiness")
-    async def readiness() -> dict[str, Any]:
+    @app.get("/trade-helper")
+    async def trade_helper(
+        refresh: bool = Query(False),
+        limit: int = Query(20, ge=1, le=50),
+        platform: str | None = Query(None),
+    ) -> dict[str, Any]:
+        """``?refresh=true`` generates fresh setups on demand (cooldown-guarded)."""
+        return await _trade_helper_payload(
+            refresh=refresh, limit=limit, platform=platform
+        )
+
+    async def _readiness_payload(platform: str | None = None) -> dict[str, Any]:
         """Stage 0 paper graduation readiness from Neon/SQLite ledger facts."""
         if worker is None:
             return {
@@ -374,6 +489,12 @@ def create_app(state: WorkerState, worker: AutonomousWorker | None = None) -> Fa
             max_drawdown_pct=Decimal("5"),
             min_expectancy_usd=Decimal("0"),
         )
+        for row in rows:
+            sid = str(row.get("strategy") or "")
+            plat = STRATEGY_TO_PLATFORM.get(sid)
+            row["platform"] = plat or ("demo" if sid == "stage0_demo" else "unattributed")
+            row["attribution"] = f"strategy_id:{sid}" if plat else "unattributed"
+        filtered = _filter_platform(rows, platform)
         platform_blockers: list[str] = []
         if state.kill_switch_active:
             platform_blockers.append("kill switch active")
@@ -381,7 +502,7 @@ def create_app(state: WorkerState, worker: AutonomousWorker | None = None) -> Fa
             platform_blockers.append(
                 f"platform ticks {state.loops_completed} < 50"
             )
-        any_ready = any(r.get("ready_for_live") for r in rows)
+        any_ready = any(r.get("ready_for_live") for r in filtered)
         return {
             "platform_ready": bool(any_ready) and not platform_blockers,
             "mode": worker.settings.execution_mode.value,
@@ -390,8 +511,9 @@ def create_app(state: WorkerState, worker: AutonomousWorker | None = None) -> Fa
             "loops_completed": state.loops_completed,
             "equity_usd": str(state.equity_usd),
             "drawdown_pct": str(state.drawdown_pct),
-            "strategies": rows,
+            "strategies": filtered,
             "blockers": platform_blockers,
+            "platform": platform or "all",
             "gates": {
                 "min_ticks": 50,
                 "min_fills": 10,
@@ -401,10 +523,59 @@ def create_app(state: WorkerState, worker: AutonomousWorker | None = None) -> Fa
             },
         }
 
-    @app.get("/intel")
-    async def intel(
-        limit: int = Query(50, ge=1, le=100),
-        movers: int = Query(10, ge=1, le=50),
+    @app.get("/readiness")
+    async def readiness(
+        platform: str | None = Query(None),
+    ) -> dict[str, Any]:
+        return await _readiness_payload(platform)
+
+    @app.get("/platforms")
+    async def platforms() -> dict[str, Any]:
+        """Platform catalog + per-venue summaries for the dashboard selector.
+
+        Global kill switch, drawdown, equity, and cash stay on /status. This
+        endpoint never exposes per-platform risk limits or live toggles.
+        """
+        pos_payload: list[dict[str, Any]] = []
+        ready_rows: list[dict[str, Any]] = []
+        if worker is not None:
+            pos_resp = await _positions_payload()
+            pos_payload = list(pos_resp.get("positions") or [])
+            ready_resp = await _readiness_payload()
+            ready_rows = list(ready_resp.get("strategies") or [])
+        feed_health = dict(state.feed_health)
+        live_flags = dict(state.venue_live_flags)
+        summaries = [
+            _platform_summary(
+                platform=pid,
+                positions=pos_payload,
+                readiness_rows=ready_rows,
+                feed_health=feed_health,
+                venue_live_flags=live_flags,
+                strategy_errors=dict(state.strategy_errors),
+            )
+            for pid in PLATFORM_IDS
+        ]
+        return {
+            "platforms": [
+                {"id": "all", "label": PLATFORM_LABELS["all"]},
+                *[{"id": p, "label": PLATFORM_LABELS[p]} for p in PLATFORM_IDS],
+            ],
+            "summaries": {s["platform"]: s for s in summaries},
+            "unattributed_positions": sum(
+                1 for p in pos_payload if p.get("platform") == "unattributed"
+            ),
+            "note": (
+                "Shared commander: one kill switch, one risk manager, one ledger. "
+                "Per-platform views filter data only; live stays locked."
+            ),
+        }
+
+    async def _intel_payload(
+        *,
+        limit: int = 50,
+        movers: int = 10,
+        platform: str | None = None,
     ) -> dict[str, Any]:
         """Latest Polymarket + Kalshi snapshots, probability movers, Trade Helpers."""
         empty = {
@@ -480,21 +651,33 @@ def create_app(state: WorkerState, worker: AutonomousWorker | None = None) -> Fa
                     continue
             signals = [s.to_dict() for s in generate_trade_helpers(records)]
 
+        snap_e = [enrich_row(s, kind="intel") for s in snapshots]
+        mover_e = [enrich_row(m, kind="intel") for m in mover_rows]
+        sig_e = [enrich_row(s, kind="intel") for s in signals]
         return {
             "enabled": live_on,
             "batch_id": state.intel_last_batch_id
-            or (snapshots[0].get("batch_id") if snapshots else None),
+            or (snap_e[0].get("batch_id") if snap_e else None),
             "captured_at": state.intel_captured_at
-            or (snapshots[0].get("captured_at") if snapshots else None),
-            "snapshot_count": state.intel_snapshot_count or len(snapshots),
-            "signal_count": state.intel_signal_count or len(signals),
-            "snapshots": snapshots,
-            "polymarket": [s for s in snapshots if s.get("venue") == "polymarket"],
-            "kalshi": [s for s in snapshots if s.get("venue") == "kalshi"],
-            "movers": mover_rows,
-            "signals": signals,
+            or (snap_e[0].get("captured_at") if snap_e else None),
+            "snapshot_count": state.intel_snapshot_count or len(snap_e),
+            "signal_count": state.intel_signal_count or len(sig_e),
+            "snapshots": _filter_platform(snap_e, platform),
+            "polymarket": [s for s in snap_e if s.get("venue") == "polymarket"],
+            "kalshi": [s for s in snap_e if s.get("venue") == "kalshi"],
+            "movers": _filter_platform(mover_e, platform),
+            "signals": _filter_platform(sig_e, platform),
+            "platform": platform or "all",
             "errors": errors,
         }
+
+    @app.get("/intel")
+    async def intel(
+        limit: int = Query(50, ge=1, le=100),
+        movers: int = Query(10, ge=1, le=50),
+        platform: str | None = Query(None),
+    ) -> dict[str, Any]:
+        return await _intel_payload(limit=limit, movers=movers, platform=platform)
 
     def _refuse_live_or_limit_raise(body: dict[str, Any] | None) -> None:
         """Hard refuse any payload that would enable live trading or raise limits."""
@@ -542,8 +725,7 @@ def create_app(state: WorkerState, worker: AutonomousWorker | None = None) -> Fa
                 return body
         return {}
 
-    @app.get("/equity")
-    async def equity_curve(limit: int = Query(100, ge=1, le=500)) -> dict[str, Any]:
+    async def _equity_payload(limit: int = 100) -> dict[str, Any]:
         """Equity snapshot history for the dashboard curve (real ledger data only)."""
         if worker is None:
             return {"points": [], "count": 0}
@@ -553,6 +735,10 @@ def create_app(state: WorkerState, worker: AutonomousWorker | None = None) -> Fa
         )
         return {"points": points, "count": len(points), "mode": worker.settings.execution_mode.value}
 
+    @app.get("/equity")
+    async def equity_curve(limit: int = Query(100, ge=1, le=500)) -> dict[str, Any]:
+        return await _equity_payload(limit=limit)
+
     @app.get("/admin/commander")
     async def commander_snapshot(
         _: None = Depends(require_admin),
@@ -561,12 +747,12 @@ def create_app(state: WorkerState, worker: AutonomousWorker | None = None) -> Fa
         if worker is None:
             raise HTTPException(status_code=503, detail="worker not attached")
         status_body = await status()
-        positions_body = await positions()
-        intents_body = await intents(limit=20)
-        intel_body = await intel(limit=30, movers=10)
-        helper_body = await trade_helper(refresh=False, limit=20)
-        ready_body = await readiness()
-        equity_body = await equity_curve(limit=100)
+        positions_body = await _positions_payload()
+        intents_body = await _intents_payload(limit=20)
+        intel_body = await _intel_payload(limit=30, movers=10)
+        helper_body = await _trade_helper_payload(refresh=False, limit=20)
+        ready_body = await _readiness_payload()
+        equity_body = await _equity_payload(limit=100)
         audit = await worker.ledger.list_admin_audit(limit=20)
         return {
             "ok": True,

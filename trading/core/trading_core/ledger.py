@@ -847,6 +847,41 @@ class Ledger:
             rows = (await session.execute(stmt)).scalars().all()
             return [_row_to_position(r) for r in rows]
 
+    async def latest_strategy_by_symbol(
+        self,
+        mode: ExecutionMode | None = None,
+    ) -> dict[str, str]:
+        """Map SYMBOL → newest order-intent strategy_id (via fills, else intents).
+
+        Used to attribute paper positions (venue=paper) back to a Stage 0 strategy /
+        platform. Keys are uppercased symbols.
+        """
+        out: dict[str, str] = {}
+        async with self._session_factory() as session:
+            fill_stmt = (
+                select(FillRow.symbol, OrderIntentRow.strategy_id, FillRow.filled_at)
+                .join(OrderIntentRow, FillRow.order_id == OrderIntentRow.id)
+                .order_by(FillRow.filled_at.desc())
+            )
+            if mode is not None:
+                fill_stmt = fill_stmt.where(FillRow.mode == mode.value)
+            for symbol, strategy_id, _ts in (await session.execute(fill_stmt)).all():
+                key = str(symbol or "").upper()
+                if key and key not in out and strategy_id:
+                    out[key] = str(strategy_id)
+
+            intent_stmt = (
+                select(OrderIntentRow.symbol, OrderIntentRow.strategy_id, OrderIntentRow.created_at)
+                .order_by(OrderIntentRow.created_at.desc())
+            )
+            if mode is not None:
+                intent_stmt = intent_stmt.where(OrderIntentRow.mode == mode.value)
+            for symbol, strategy_id, _ts in (await session.execute(intent_stmt)).all():
+                key = str(symbol or "").upper()
+                if key and key not in out and strategy_id:
+                    out[key] = str(strategy_id)
+        return out
+
     async def save_intel_snapshots(
         self,
         batch_id: str,

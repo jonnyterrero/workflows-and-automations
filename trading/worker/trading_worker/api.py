@@ -38,6 +38,16 @@ def _filter_platform(rows: list[dict[str, Any]], platform: str | None) -> list[d
     return [r for r in rows if r.get("platform") == platform]
 
 
+def _parse_market_value(raw: Any) -> Decimal | None:
+    """Return Decimal market value, or None when missing/unparseable (never treat as 0)."""
+    if raw is None or raw == "":
+        return None
+    try:
+        return Decimal(str(raw))
+    except Exception:
+        return None
+
+
 def _platform_summary(
     *,
     platform: str,
@@ -53,11 +63,12 @@ def _platform_summary(
     plat_pos = [p for p in positions if p.get("platform") == platform]
     exposure = Decimal("0")
     unrealized = Decimal("0")
+    unvalued = 0
     for p in plat_pos:
-        try:
-            mv = Decimal(str(p.get("market_value") or 0))
-        except Exception:
-            mv = Decimal("0")
+        mv = _parse_market_value(p.get("market_value"))
+        if mv is None:
+            unvalued += 1
+            continue
         exposure += abs(mv)
         try:
             qty = Decimal(str(p.get("quantity") or 0))
@@ -86,6 +97,8 @@ def _platform_summary(
         "label": PLATFORM_LABELS.get(platform, platform),
         "open_positions": len(plat_pos),
         "exposure_usd": str(exposure),
+        "unvalued_positions": unvalued,
+        "exposure_complete": unvalued == 0,
         # None when unavailable — dashboard must not invent $0.00.
         "realized_pnl_usd": realized_val,
         "realized_pnl_available": bool(realized_available),
@@ -106,6 +119,28 @@ def _platform_summary(
 
 def create_app(state: WorkerState, worker: AutonomousWorker | None = None) -> FastAPI:
     app = FastAPI(title="Autonomous Trading Worker", version="0.4.0")
+
+    async def _resolved_global_realized_pnl() -> tuple[Decimal, str]:
+        """Ledger-backed realized used by both /status and /platforms.
+
+        Prefer Neon/SQLite ``worker_state`` so a cold serverless instance does not
+        reconcile against an in-memory default of 0. Fall back to the residual
+        identity ``equity - unrealized - starting`` when worker_state is absent.
+        """
+        if worker is not None:
+            ws = await worker.ledger.get_worker_state()
+            if ws is not None:
+                val = Decimal(str(ws["realized_pnl_usd"]))
+                state.realized_pnl_usd = val
+                return val, "worker_state"
+            starting = Decimal(str(worker.settings.starting_paper_equity_usd))
+            equity = Decimal(str(state.equity_usd))
+            unreal = Decimal(str(getattr(state, "unrealized_pnl_usd", Decimal(0))))
+            computed = equity - unreal - starting
+            # Keep memory aligned with what /status will report.
+            state.realized_pnl_usd = computed
+            return computed, "residual"
+        return Decimal(str(getattr(state, "realized_pnl_usd", Decimal(0)))), "memory"
 
     def _admin_token() -> str:
         if worker is not None:
@@ -189,6 +224,7 @@ def create_app(state: WorkerState, worker: AutonomousWorker | None = None) -> Fa
             "seed": "ledger (seeded)",
             "defaults": "defaults",
         }.get(runtime_src, f"ledger ({runtime_src})")
+        realized, realized_src = await _resolved_global_realized_pnl()
         return {
             "mode": state.mode.value,
             "platform_mode": getattr(state, "platform_mode", "dual"),
@@ -204,7 +240,8 @@ def create_app(state: WorkerState, worker: AutonomousWorker | None = None) -> Fa
             "equity_usd": str(state.equity_usd),
             "cash_usd": str(state.cash_usd),
             "daily_pnl_usd": str(state.daily_pnl_usd),
-            "realized_pnl_usd": str(getattr(state, "realized_pnl_usd", Decimal(0))),
+            "realized_pnl_usd": str(realized),
+            "realized_pnl_source": realized_src,
             "unrealized_pnl_usd": str(getattr(state, "unrealized_pnl_usd", Decimal(0))),
             "peak_equity_usd": str(getattr(state, "peak_equity_usd", state.equity_usd)),
             "drawdown_pct": str(state.drawdown_pct),
@@ -564,9 +601,9 @@ def create_app(state: WorkerState, worker: AutonomousWorker | None = None) -> Fa
             )
             realized_by_platform = aggregate_realized_by_platform(by_strategy)
             realized_available = True
-            # Reconcile to the same global residual shown on /status.
+            # Same global figure /status returns (ledger worker_state, else residual).
             ledger_sum = sum(realized_by_platform.values(), Decimal("0"))
-            global_realized = Decimal(str(getattr(state, "realized_pnl_usd", Decimal(0))))
+            global_realized, realized_src = await _resolved_global_realized_pnl()
             residual = global_realized - ledger_sum
             if residual != 0:
                 realized_by_platform["unattributed"] = (
@@ -579,6 +616,9 @@ def create_app(state: WorkerState, worker: AutonomousWorker | None = None) -> Fa
                 (realized_by_platform.get(pid, Decimal("0")) for pid in PLATFORM_IDS),
                 Decimal("0"),
             ) + realized_unattributed
+        else:
+            realized_src = "memory"
+            global_realized = Decimal("0")
         feed_health = dict(state.feed_health)
         live_flags = dict(state.venue_live_flags)
         summaries = [
@@ -604,15 +644,17 @@ def create_app(state: WorkerState, worker: AutonomousWorker | None = None) -> Fa
                 1 for p in pos_payload if p.get("platform") == "unattributed"
             ),
             "realized_pnl_available": realized_available,
+            "realized_pnl_source": realized_src if realized_available else None,
+            "realized_pnl_global_usd": str(global_realized) if realized_available else None,
             "realized_pnl_unattributed_usd": str(realized_unattributed)
             if realized_available
             else None,
             "realized_pnl_total_usd": str(realized_total) if realized_available else None,
             "realized_pnl_note": (
                 "Per-platform realized = FIFO closed matches minus remaining open-lot "
-                "buy fees, attributed by strategy_id. Residual vs global /status "
-                "realized is kept under Unattributed so platform + unattributed "
-                "reconciles to the global figure."
+                "buy fees, attributed by strategy_id. Residual vs the same ledger-backed "
+                "global figure /status uses is kept under Unattributed so platform + "
+                "unattributed reconciles to that global."
                 if realized_available
                 else "Realized PnL per platform unavailable."
             ),

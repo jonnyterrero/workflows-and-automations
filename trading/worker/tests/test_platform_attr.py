@@ -21,7 +21,7 @@ from trading_core.models import (
 )
 from trading_core.risk import RiskEngine
 
-from trading_worker.api import create_app
+from trading_worker.api import _platform_summary, create_app
 from trading_worker.platform_attr import (
     PLATFORM_IDS,
     attribute_platform,
@@ -206,6 +206,42 @@ async def test_positions_and_platforms_api_attribution(tmp_path) -> None:
         assert "Engage kill switch" in text
         assert "id=\"v-equity\"" in text
         assert "no prediction-market intel" in text
+        assert "Never reuse the global flag" in text
+        assert "market_value == null" in text or "have no market value" in text
+
+
+def test_platform_summary_excludes_null_market_value() -> None:
+    summary = _platform_summary(
+        platform="kalshi",
+        positions=[
+            {
+                "platform": "kalshi",
+                "symbol": "KX-A",
+                "quantity": "10",
+                "avg_cost": "0.40",
+                "market_value": "3.50",
+            },
+            {
+                "platform": "kalshi",
+                "symbol": "KX-B",
+                "quantity": "5",
+                "avg_cost": "0.50",
+                "market_value": None,
+            },
+        ],
+        readiness_rows=[],
+        feed_health={},
+        venue_live_flags={},
+        strategy_errors={},
+        realized_by_platform={"kalshi": Decimal("0")},
+        realized_available=True,
+    )
+    # Only the valued position contributes; null MV is not treated as $0.
+    assert Decimal(summary["exposure_usd"]) == Decimal("3.50")
+    assert Decimal(summary["unrealized_pnl_usd"]) == Decimal("3.50") - Decimal("4.00")
+    assert summary["unvalued_positions"] == 1
+    assert summary["exposure_complete"] is False
+    assert summary["open_positions"] == 2
 
 
 @pytest.mark.asyncio
@@ -252,8 +288,6 @@ async def test_platforms_realized_reconciles_to_global(tmp_path) -> None:
                 mode=ExecutionMode.PAPER,
             )
         )
-    # Global residual matches worker formula for open-fee books.
-    state.realized_pnl_usd = Decimal("-0.20")
     worker = AutonomousWorker(
         settings=settings,
         ledger=ledger,
@@ -263,8 +297,21 @@ async def test_platforms_realized_reconciles_to_global(tmp_path) -> None:
         state=state,
     )
     await worker.setup()
-    # Keep the seeded global figure after setup hydration.
-    state.realized_pnl_usd = Decimal("-0.20")
+    # Persist the ledger-backed global figure both endpoints resolve from.
+    await ledger.upsert_worker_state(
+        cash_usd=Decimal("997"),
+        equity_usd=Decimal("999.80"),
+        realized_pnl_usd=Decimal("-0.20"),
+        unrealized_pnl_usd=Decimal("0"),
+        peak_equity_usd=Decimal("1000"),
+        drawdown_pct=Decimal("0"),
+        loops_completed=1,
+        kill_switch_active=False,
+        kill_switch_reason=None,
+        mode=ExecutionMode.PAPER,
+    )
+    # Simulate cold memory: in-RAM realized is still 0 until resolved from ledger.
+    state.realized_pnl_usd = Decimal("0")
 
     app = create_app(state, worker)
     transport = ASGITransport(app=app)
@@ -273,6 +320,9 @@ async def test_platforms_realized_reconciles_to_global(tmp_path) -> None:
         plats = (await client.get("/platforms")).json()
         global_r = Decimal(str(status["realized_pnl_usd"]))
         assert global_r == Decimal("-0.20")
+        assert status["realized_pnl_source"] == "worker_state"
+        assert plats["realized_pnl_source"] == "worker_state"
+        assert Decimal(str(plats["realized_pnl_global_usd"])) == global_r
         assert plats["realized_pnl_available"] is True
         kalshi_r = Decimal(str(plats["summaries"]["kalshi"]["realized_pnl_usd"]))
         pmus_r = Decimal(str(plats["summaries"]["polymarket_us"]["realized_pnl_usd"]))
@@ -292,3 +342,87 @@ async def test_platforms_realized_reconciles_to_global(tmp_path) -> None:
         assert intel_okx["has_prediction_intel"] is False
         assert intel_okx["empty_note"]
         assert intel_okx["snapshot_count"] == 0
+
+
+@pytest.mark.asyncio
+async def test_readiness_platform_flag_uses_filtered_strategies(tmp_path) -> None:
+    """Filtered readiness must not inherit another platform's ready_for_live."""
+    db = tmp_path / "ready.db"
+    url = f"sqlite+aiosqlite:///{db}"
+    settings = PlatformSettings(
+        execution_mode=ExecutionMode.PAPER,
+        database_url=url,
+        starting_paper_equity_usd=Decimal(1000),
+        live_enabled=False,
+        live_feeds_enabled=False,
+    )
+    ledger = Ledger(url)
+    await ledger.create_tables()
+    state = WorkerState()
+    state.loops_completed = 100
+    state.active_strategies = ["stage0_kalshi", "stage0_okx_crypto"]
+    worker = AutonomousWorker(
+        settings=settings,
+        ledger=ledger,
+        risk_engine=RiskEngine(RiskConfig(live_enabled=False)),
+        adapter=PaperAdapter(starting_cash_usd=Decimal(1000)),
+        strategies=[Stage0DemoStrategy(mode=ExecutionMode.PAPER, symbol="KXETHD-DEMO")],
+        state=state,
+    )
+    await worker.setup()
+    state.loops_completed = 100
+    state.active_strategies = ["stage0_kalshi", "stage0_okx_crypto"]
+    state.kill_switch_active = False
+
+    # Enough kalshi fills/ticks so readiness can become ready when gates pass.
+    for i in range(12):
+        intent = OrderIntent(
+            strategy_id="stage0_kalshi",
+            venue=Venue.PAPER,
+            symbol=f"KXREADY-{i}",
+            asset_class=AssetClass.BINARY_EVENT,
+            side=OrderSide.BUY,
+            quantity=Decimal("1"),
+            limit_price=Decimal("0.40"),
+            outcome=BinaryOutcome.YES,
+            mode=ExecutionMode.PAPER,
+        )
+        await ledger.save_order_intent(intent)
+        await ledger.save_fill(
+            Fill(
+                order_id=intent.id,
+                venue=Venue.PAPER,
+                symbol=intent.symbol,
+                side=OrderSide.BUY,
+                quantity=Decimal("1"),
+                price=Decimal("0.40"),
+                fee_usd=Decimal("0"),
+                mode=ExecutionMode.PAPER,
+            )
+        )
+    # Fake ticks via strategy_readiness gates: ticks_completed comes from loops.
+    # strategy_readiness uses loops_completed for ticks; fills from ledger.
+    # Also need expectancy/drawdown gates: closed trades optional if min_expectancy 0.
+    # ready_for_live needs min_ticks=50 and min_fills=10 — loops=100, fills=12 for kalshi.
+
+    app = create_app(state, worker)
+    transport = ASGITransport(app=app)
+    async with AsyncClient(transport=transport, base_url="http://test") as client:
+        all_ready = (await client.get("/readiness")).json()
+        kalshi_rows = [
+            r for r in all_ready["strategies"] if r.get("platform") == "kalshi"
+        ]
+        okx_rows = [
+            r for r in all_ready["strategies"] if r.get("platform") == "okx_us"
+        ]
+        assert kalshi_rows and kalshi_rows[0]["ready_for_live"] is True
+        assert not okx_rows or okx_rows[0]["ready_for_live"] is False
+
+        okx = (await client.get("/readiness", params={"platform": "okx_us"})).json()
+        assert okx["platform"] == "okx_us"
+        assert okx["platform_ready"] is False
+        assert all(r.get("platform") == "okx_us" for r in okx["strategies"])
+
+        kalshi = (await client.get("/readiness", params={"platform": "kalshi"})).json()
+        assert kalshi["platform"] == "kalshi"
+        assert kalshi["platform_ready"] is True

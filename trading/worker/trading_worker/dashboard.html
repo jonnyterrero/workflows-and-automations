@@ -958,14 +958,27 @@
       const ready = filterByPlatform(data.readiness.strategies || [], platform);
       let exposure = 0;
       let unreal = 0;
+      let unvalued = 0;
       pos.forEach(p => {
-        const mv = Number(p.market_value || 0);
+        // Null/missing market_value must not be treated as $0 (would invent losses).
+        if (p.market_value == null || p.market_value === "") {
+          unvalued += 1;
+          return;
+        }
+        const mv = Number(p.market_value);
+        if (!Number.isFinite(mv)) {
+          unvalued += 1;
+          return;
+        }
         const qty = Number(p.quantity || 0);
         const avg = Number(p.avg_cost || 0);
-        if (Number.isFinite(mv)) exposure += Math.abs(mv);
-        if (Number.isFinite(mv) && Number.isFinite(qty) && Number.isFinite(avg)) unreal += mv - qty * avg;
+        exposure += Math.abs(mv);
+        if (Number.isFinite(qty) && Number.isFinite(avg)) unreal += mv - qty * avg;
       });
       const liveFlag = summary ? !!summary.live : false;
+      const unvaluedN = summary && summary.unvalued_positions != null
+        ? Number(summary.unvalued_positions)
+        : unvalued;
       document.getElementById("ps-open").textContent = String(summary ? summary.open_positions : pos.length);
       document.getElementById("ps-exposure").textContent = money(summary ? summary.exposure_usd : exposure);
       const realizedAvailable = summary
@@ -989,8 +1002,14 @@
       const liveEl = document.getElementById("ps-live");
       liveEl.textContent = liveFlag ? "true (locked)" : "false";
       liveEl.className = "val " + (liveFlag ? "bad" : "ok");
-      note.classList.remove("visible");
-      note.textContent = "";
+      if (unvaluedN > 0) {
+        note.classList.add("visible");
+        note.textContent = unvaluedN
+          + " open position(s) have no market value and are excluded from exposure and unrealized PnL.";
+      } else {
+        note.classList.remove("visible");
+        note.textContent = "";
+      }
     }
 
     function applyPlatformView() {
@@ -1121,12 +1140,22 @@
 
     function renderReadiness(readiness, platform) {
       const strategies = filterByPlatform(readiness.strategies || [], platform);
+      const sharedBlockers = readiness.blockers || [];
+      // Never reuse the global flag on a filtered tab: derive from visible rows.
+      let platformReady;
+      if (!platform || platform === "all") {
+        platformReady = !!readiness.platform_ready;
+      } else if (!strategies.length) {
+        platformReady = false;
+      } else {
+        platformReady = strategies.some(s => s.ready_for_live) && sharedBlockers.length === 0;
+      }
       document.getElementById("readiness-meta").innerHTML = `
         Platform ready:
-        <strong class="${readiness.platform_ready ? "ok" : "warn"}">${readiness.platform_ready}</strong>
+        <strong class="${platformReady ? "ok" : "warn"}">${platformReady}</strong>
         · loops ${esc(readiness.loops_completed)}
         ${platform !== "all" ? ` · ${esc(platformLabel(platform))}` : ""}
-        ${(readiness.blockers || []).length ? ` · <span class="warn">${esc((readiness.blockers || []).join("; "))}</span>` : ""}
+        ${sharedBlockers.length ? ` · <span class="warn">${esc(sharedBlockers.join("; "))}</span>` : ""}
       `;
       const gates = readiness.gates || {};
       const minTicks = Number(gates.min_ticks || 50);

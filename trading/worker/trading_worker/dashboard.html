@@ -1037,7 +1037,8 @@
       const noPredIntel = platform === "okx_us" || platform === "public";
       const snaps = filterByPlatform(intel.snapshots || [], platform);
       const allMovers = (intel.movers || []).length ? intel.movers : (intel.snapshots || []);
-      const movers = filterByPlatform(allMovers, platform).slice(0, 8);
+      // Do not slice before interleave on All, or one venue dominates the page.
+      const movers = filterByPlatform(allMovers, platform);
       const snapCount = snaps.length;
       const moverCount = filterByPlatform(intel.movers || [], platform).length;
       if (noPredIntel) {

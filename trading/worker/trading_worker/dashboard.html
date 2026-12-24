@@ -327,6 +327,71 @@
       text-align: center;
       line-height: 1.6;
     }
+    .platform-bar {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 0.4rem;
+      margin: 0 0 0.85rem;
+      align-items: center;
+    }
+    .platform-bar .plat-label {
+      color: var(--muted);
+      font-size: 0.72rem;
+      text-transform: uppercase;
+      letter-spacing: 0.06em;
+      margin-right: 0.25rem;
+    }
+    .plat-tab {
+      appearance: none;
+      border: 1px solid var(--line);
+      background: var(--panel);
+      color: var(--muted);
+      border-radius: 999px;
+      padding: 0.38rem 0.75rem;
+      font: inherit;
+      font-size: 0.8rem;
+      cursor: pointer;
+    }
+    .plat-tab:hover { color: var(--text); border-color: color-mix(in srgb, var(--accent) 40%, var(--line)); }
+    .plat-tab.active {
+      color: var(--text);
+      background: color-mix(in srgb, var(--accent) 18%, var(--panel));
+      border-color: color-mix(in srgb, var(--accent) 55%, var(--line));
+    }
+    .platform-summary {
+      display: none;
+      grid-template-columns: repeat(6, minmax(0, 1fr));
+      gap: 0.55rem;
+      margin: 0 0 0.85rem;
+    }
+    .platform-summary.visible { display: grid; }
+    .platform-summary .psum {
+      border: 1px solid var(--line);
+      border-radius: 12px;
+      background: var(--panel);
+      padding: 0.55rem 0.7rem;
+      min-width: 0;
+    }
+    .platform-summary .psum .label {
+      font-size: 0.65rem;
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+      color: var(--muted);
+    }
+    .platform-summary .psum .val {
+      font-family: var(--mono);
+      font-size: 0.95rem;
+      margin-top: 0.2rem;
+      overflow-wrap: break-word;
+      word-break: normal;
+    }
+    .attr-note {
+      display: none;
+      margin: 0 0 0.75rem;
+      font-size: 0.75rem;
+      color: var(--muted);
+    }
+    .attr-note.visible { display: block; }
     @keyframes rise {
       from { opacity: 0; transform: translateY(6px); }
       to { opacity: 1; transform: none; }
@@ -334,6 +399,7 @@
     @media (max-width: 960px) {
       .span-2, .span-3, .span-4, .kpi { grid-column: span 6; }
       .span-6, .span-8 { grid-column: span 12; }
+      .platform-summary { grid-template-columns: repeat(3, minmax(0, 1fr)); }
     }
     @media (max-width: 720px) {
       .shell { flex-direction: column; }
@@ -352,6 +418,8 @@
       .value { font-size: 1.2rem; }
       table.data { display: none; }
       .card-list { display: flex; }
+      .platform-summary { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+      .plat-tab { font-size: 0.74rem; padding: 0.34rem 0.6rem; }
     }
   </style>
 </head>
@@ -384,6 +452,24 @@
           <span class="badge" id="ks-badge">kill ok</span>
         </div>
       </header>
+
+      <div class="platform-bar" role="tablist" aria-label="Platform filter">
+        <span class="plat-label">Platform</span>
+        <button type="button" class="plat-tab active" data-platform="all" role="tab" aria-selected="true">All</button>
+        <button type="button" class="plat-tab" data-platform="kalshi" role="tab" aria-selected="false">Kalshi</button>
+        <button type="button" class="plat-tab" data-platform="polymarket_us" role="tab" aria-selected="false">Polymarket US</button>
+        <button type="button" class="plat-tab" data-platform="okx_us" role="tab" aria-selected="false">OKX US</button>
+        <button type="button" class="plat-tab" data-platform="public" role="tab" aria-selected="false">Public.com</button>
+      </div>
+      <div class="platform-summary" id="platform-summary" aria-live="polite">
+        <div class="psum"><div class="label">Open positions</div><div class="val" id="ps-open">-</div></div>
+        <div class="psum"><div class="label">Exposure</div><div class="val" id="ps-exposure">-</div></div>
+        <div class="psum"><div class="label">Realized PnL</div><div class="val" id="ps-realized">-</div></div>
+        <div class="psum"><div class="label">Unrealized PnL</div><div class="val" id="ps-unrealized">-</div></div>
+        <div class="psum"><div class="label">Strategy status</div><div class="val" id="ps-strategies">-</div></div>
+        <div class="psum"><div class="label">Live flag</div><div class="val" id="ps-live">false</div></div>
+      </div>
+      <div class="attr-note" id="attr-note"></div>
 
       <div class="bento">
         <section class="tile kpi" id="kpi-equity">
@@ -539,7 +625,7 @@
             <table class="data">
               <thead>
                 <tr>
-                  <th>Venue</th>
+                  <th>Platform</th>
                   <th>Market</th>
                   <th>Out</th>
                   <th>Qty</th>
@@ -559,6 +645,7 @@
             <table class="data">
               <thead>
                 <tr>
+                  <th>Platform</th>
                   <th>Strategy</th>
                   <th>Market</th>
                   <th>Side</th>
@@ -577,6 +664,7 @@
       <div class="footer">
         JSON:
         <a href="/status">/status</a> ·
+        <a href="/platforms">/platforms</a> ·
         <a href="/equity">/equity</a> ·
         <a href="/trade-helper">/trade-helper</a> ·
         <a href="/readiness">/readiness</a> ·
@@ -591,7 +679,31 @@
   <script>
     const TOKEN_KEY = "polybot_admin_token";
     const TZ = "America/New_York";
+    const PLATFORM_LABELS = {
+      all: "All",
+      kalshi: "Kalshi",
+      polymarket_us: "Polymarket US",
+      okx_us: "OKX US",
+      public: "Public.com",
+      demo: "Demo",
+      unattributed: "Unattributed",
+    };
+    const FEEDS_BY_PLATFORM = {
+      kalshi: ["kalshi"],
+      polymarket_us: ["polymarket"],
+      okx_us: ["okx", "coinbase"],
+      public: ["equity", "polygon"],
+    };
+    let selectedPlatform = "all";
+    let cache = null;
 
+    function platformLabel(id) {
+      return PLATFORM_LABELS[id] || id || "Unattributed";
+    }
+    function filterByPlatform(rows, platform) {
+      if (!platform || platform === "all") return rows || [];
+      return (rows || []).filter(r => r.platform === platform);
+    }
     function money(v) {
       if (v === undefined || v === null || v === "") return "-";
       const n = Number(v);
@@ -702,28 +814,27 @@
       return `<div class="row-card"><div class="card-title">${title}</div><dl class="kv">${rows}</dl></div>`;
     }
 
-    async function loadHelper(refresh) {
-      const url = refresh ? "/trade-helper?refresh=true" : "/trade-helper";
-      const helper = await fetch(url).then(r => r.json());
+    function renderHelper(helper, platform) {
       const meta = document.getElementById("helper-meta");
       const rows = document.getElementById("helper-rows");
       const cards = document.getElementById("helper-cards");
-      const setups = helper.setups || [];
+      const setups = filterByPlatform(helper.setups || [], platform);
       meta.innerHTML = `
         <span class="${helper.enabled ? "ok" : "warn"}">${helper.enabled ? "LIVE_FEEDS on" : "feeds off"}</span>
         · setups: <strong>${setups.length}</strong>
+        ${platform !== "all" ? ` · ${esc(platformLabel(platform))}` : ""}
         ${helper.refreshed ? " · refreshed" : ""}
         ${helper.cooldown_remaining_seconds ? ` · cooldown ${helper.cooldown_remaining_seconds}s` : ""}
       `;
       if (!setups.length) {
         rows.innerHTML = `<tr><td colspan="8" class="hint">No setups yet</td></tr>`;
         cards.innerHTML = `<div class="hint">No setups yet</div>`;
-        return helper;
+        return;
       }
       rows.innerHTML = setups.map(s => {
         const title = s.thesis || s.question || s.title || "";
         return `<tr>
-          <td class="id">${esc(s.venue)}</td>
+          <td class="id">${esc(platformLabel(s.platform) || s.venue)}</td>
           <td>${marketCell(title, s.symbol)}</td>
           <td class="num">${esc(s.direction)}</td>
           <td class="num">${esc(price(s.entry))}</td>
@@ -736,7 +847,7 @@
       cards.innerHTML = setups.map(s => {
         const title = humanTitle(s.thesis || s.question || s.title, s.symbol);
         return kvCard(esc(title.slice(0, 80)), [
-          ["Venue", esc(s.venue)],
+          ["Platform", esc(platformLabel(s.platform) || s.venue)],
           ["Dir", esc(s.direction)],
           ["Entry", esc(price(s.entry))],
           ["Exit", esc(price(s.target_exit))],
@@ -746,6 +857,13 @@
           ["Slug", esc((s.symbol || "-").toString().slice(0, 40) + ((s.symbol || "").length > 40 ? "..." : ""))],
         ]);
       }).join("");
+    }
+
+    async function loadHelper(refresh) {
+      const url = refresh ? "/trade-helper?refresh=true" : "/trade-helper";
+      const helper = await fetch(url).then(r => r.json());
+      if (cache) cache.helper = helper;
+      renderHelper(helper, selectedPlatform);
       return helper;
     }
 
@@ -798,12 +916,18 @@
         " · y " + money(min) + " to " + money(max);
     }
 
-    function renderFeeds(health) {
+    function renderFeeds(health, platform) {
       const el = document.getElementById("feed-health");
-      const feeds = (health && health.feeds) || health || {};
+      let feeds = (health && health.feeds) || health || {};
+      if (platform && platform !== "all") {
+        const keys = FEEDS_BY_PLATFORM[platform] || [];
+        const subset = {};
+        keys.forEach(k => { if (feeds[k] !== undefined) subset[k] = feeds[k]; });
+        feeds = subset;
+      }
       const entries = Object.entries(feeds);
       if (!entries.length) {
-        el.innerHTML = `<div class="feed-chip warn">not loaded</div>`;
+        el.innerHTML = `<div class="feed-chip warn">${platform && platform !== "all" ? "no feeds for platform" : "not loaded"}</div>`;
         return;
       }
       el.innerHTML = entries.map(([name, h]) => {
@@ -811,6 +935,98 @@
         const detail = (h && (h.detail || h.last_error)) || "-";
         return `<div class="feed-chip"><div class="${ok ? "ok" : "warn"}">${esc(name)} · ${ok ? "ok" : "wait"}</div><div class="hint">${esc(String(detail).slice(0, 48))}</div></div>`;
       }).join("");
+    }
+
+    function updatePlatformSummary(data, platform) {
+      const strip = document.getElementById("platform-summary");
+      const note = document.getElementById("attr-note");
+      if (!platform || platform === "all") {
+        strip.classList.remove("visible");
+        const unattr = (data.positions.positions || []).filter(p => p.platform === "unattributed").length;
+        if (unattr > 0) {
+          note.classList.add("visible");
+          note.textContent = unattr + " open position(s) could not be attributed to a venue module (shown as Unattributed).";
+        } else {
+          note.classList.remove("visible");
+          note.textContent = "";
+        }
+        return;
+      }
+      strip.classList.add("visible");
+      const summary = (data.platforms && data.platforms.summaries && data.platforms.summaries[platform]) || null;
+      const pos = filterByPlatform(data.positions.positions || [], platform);
+      const ready = filterByPlatform(data.readiness.strategies || [], platform);
+      let exposure = 0;
+      let unreal = 0;
+      let unvalued = 0;
+      pos.forEach(p => {
+        // Null/missing market_value must not be treated as $0 (would invent losses).
+        if (p.market_value == null || p.market_value === "") {
+          unvalued += 1;
+          return;
+        }
+        const mv = Number(p.market_value);
+        if (!Number.isFinite(mv)) {
+          unvalued += 1;
+          return;
+        }
+        const qty = Number(p.quantity || 0);
+        const avg = Number(p.avg_cost || 0);
+        exposure += Math.abs(mv);
+        if (Number.isFinite(qty) && Number.isFinite(avg)) unreal += mv - qty * avg;
+      });
+      const liveFlag = summary ? !!summary.live : false;
+      const unvaluedN = summary && summary.unvalued_positions != null
+        ? Number(summary.unvalued_positions)
+        : unvalued;
+      document.getElementById("ps-open").textContent = String(summary ? summary.open_positions : pos.length);
+      document.getElementById("ps-exposure").textContent = money(summary ? summary.exposure_usd : exposure);
+      const realizedAvailable = summary
+        ? summary.realized_pnl_available === true && summary.realized_pnl_usd != null
+        : false;
+      document.getElementById("ps-realized").textContent = realizedAvailable
+        ? money(summary.realized_pnl_usd)
+        : "n/a";
+      document.getElementById("ps-unrealized").textContent = money(summary ? summary.unrealized_pnl_usd : unreal);
+      const ids = (summary && summary.strategy_ids) || [];
+      if (summary && summary.strategy_status) {
+        document.getElementById("ps-strategies").textContent = summary.strategy_status;
+      } else if (ready.length) {
+        const readyN = ready.filter(s => s.ready_for_live).length;
+        document.getElementById("ps-strategies").textContent = readyN + "/" + ready.length + " ready";
+      } else if (ids.length) {
+        document.getElementById("ps-strategies").textContent = "0/" + ids.length + " ready";
+      } else {
+        document.getElementById("ps-strategies").textContent = "none wired";
+      }
+      const liveEl = document.getElementById("ps-live");
+      liveEl.textContent = liveFlag ? "true (locked)" : "false";
+      liveEl.className = "val " + (liveFlag ? "bad" : "ok");
+      if (unvaluedN > 0) {
+        note.classList.add("visible");
+        note.textContent = unvaluedN
+          + " open position(s) have no market value and are excluded from exposure and unrealized PnL.";
+      } else {
+        note.classList.remove("visible");
+        note.textContent = "";
+      }
+    }
+
+    function applyPlatformView() {
+      if (!cache) return;
+      const platform = selectedPlatform;
+      document.querySelectorAll(".plat-tab").forEach(btn => {
+        const on = btn.getAttribute("data-platform") === platform;
+        btn.classList.toggle("active", on);
+        btn.setAttribute("aria-selected", on ? "true" : "false");
+      });
+      updatePlatformSummary(cache, platform);
+      renderFeeds(cache.status.feed_health, platform);
+      renderHelper(cache.helper, platform);
+      renderIntel(cache.intel, platform);
+      renderReadiness(cache.readiness, platform);
+      renderPositions(cache.positions, platform);
+      renderIntents(cache.intents, platform);
     }
 
     function equitySourceHint(status) {
@@ -835,17 +1051,230 @@
       return line;
     }
 
+    function renderIntel(intel, platform) {
+      const intelMeta = document.getElementById("intel-meta");
+      const noPredIntel = platform === "okx_us" || platform === "public";
+      const snaps = filterByPlatform(intel.snapshots || [], platform);
+      const allMovers = (intel.movers || []).length ? intel.movers : (intel.snapshots || []);
+      // Do not slice before interleave on All, or one venue dominates the page.
+      const movers = filterByPlatform(allMovers, platform);
+      const snapCount = snaps.length;
+      const moverCount = filterByPlatform(intel.movers || [], platform).length;
+      if (noPredIntel) {
+        intelMeta.innerHTML = `
+          <span class="warn">no prediction-market intel</span>
+          · ${esc(platformLabel(platform))}
+          · snapshots: <strong>0</strong>
+        `;
+        const emptyMsg = esc(platformLabel(platform))
+          + " has no prediction-market intel. Intel covers Kalshi and Polymarket US only.";
+        document.getElementById("intel-rows").innerHTML =
+          `<tr><td colspan="5" class="hint">${emptyMsg}</td></tr>`;
+        document.getElementById("intel-cards").innerHTML = `<div class="hint">${emptyMsg}</div>`;
+        return;
+      }
+      intelMeta.innerHTML = `
+        <span class="${intel.enabled ? "ok" : "warn"}">${intel.enabled ? "LIVE_FEEDS on" : "feeds off / paper"}</span>
+        · snapshots: <strong>${snapCount}</strong>
+        · movers: <strong>${moverCount}</strong>
+        ${platform !== "all" ? ` · ${esc(platformLabel(platform))}` : ""}
+        ${intel.captured_at ? "· as of " + esc(formatEt(intel.captured_at)) : ""}
+      `;
+      const intelRows = document.getElementById("intel-rows");
+      const intelCards = document.getElementById("intel-cards");
+      if (!movers.length && !snaps.length) {
+        intelRows.innerHTML = `<tr><td colspan="5" class="hint">No intel snapshots yet</td></tr>`;
+        intelCards.innerHTML = `<div class="hint">No intel snapshots yet</div>`;
+        return;
+      }
+      // All view: interleave platforms so one venue cannot dominate the first page.
+      const pool = movers.length ? movers : snaps;
+      let rows;
+      if (platform === "all") {
+        const buckets = {};
+        pool.forEach(r => {
+          const key = r.platform || r.venue || "other";
+          (buckets[key] = buckets[key] || []).push(r);
+        });
+        const keys = Object.keys(buckets);
+        rows = [];
+        let i = 0;
+        while (rows.length < 8) {
+          let added = false;
+          for (const k of keys) {
+            if (buckets[k][i]) {
+              rows.push(buckets[k][i]);
+              added = true;
+              if (rows.length >= 8) break;
+            }
+          }
+          if (!added) break;
+          i += 1;
+        }
+      } else {
+        rows = pool.slice(0, 8);
+      }
+      intelRows.innerHTML = rows.map(m => {
+        const slug = m.symbol_or_slug || m.slug || m.ticker || "";
+        const title = m.question || m.title || "";
+        return `<tr>
+          <td class="id">${esc(platformLabel(m.platform) || m.venue)}</td>
+          <td>${marketCell(title, slug)}</td>
+          <td class="num">${esc(price(m.yes_price))}</td>
+          <td class="num ${Number(m.delta_prob) > 0 ? "ok" : (Number(m.delta_prob) < 0 ? "bad" : "")}">${esc(price(m.delta_prob))}</td>
+          <td class="id">${esc(m.category || "-")}</td>
+        </tr>`;
+      }).join("");
+      intelCards.innerHTML = rows.map(m => {
+        const slug = m.symbol_or_slug || m.slug || m.ticker || "";
+        const title = humanTitle(m.question || m.title, slug);
+        return kvCard(esc(title.slice(0, 80)), [
+          ["Platform", esc(platformLabel(m.platform) || m.venue)],
+          ["Yes", esc(price(m.yes_price))],
+          ["Delta", esc(price(m.delta_prob))],
+          ["Cat", esc(m.category || "-")],
+          ["Slug", esc(String(slug).slice(0, 64) || "-")],
+        ]);
+      }).join("");
+    }
+
+    function renderReadiness(readiness, platform) {
+      const strategies = filterByPlatform(readiness.strategies || [], platform);
+      const sharedBlockers = readiness.blockers || [];
+      // Never reuse the global flag on a filtered tab: derive from visible rows.
+      let platformReady;
+      if (!platform || platform === "all") {
+        platformReady = !!readiness.platform_ready;
+      } else if (!strategies.length) {
+        platformReady = false;
+      } else {
+        platformReady = strategies.some(s => s.ready_for_live) && sharedBlockers.length === 0;
+      }
+      document.getElementById("readiness-meta").innerHTML = `
+        Platform ready:
+        <strong class="${platformReady ? "ok" : "warn"}">${platformReady}</strong>
+        · loops ${esc(readiness.loops_completed)}
+        ${platform !== "all" ? ` · ${esc(platformLabel(platform))}` : ""}
+        ${sharedBlockers.length ? ` · <span class="warn">${esc(sharedBlockers.join("; "))}</span>` : ""}
+      `;
+      const gates = readiness.gates || {};
+      const minTicks = Number(gates.min_ticks || 50);
+      const minFills = Number(gates.min_fills || 10);
+      const readinessRows = document.getElementById("readiness-rows");
+      const readinessCards = document.getElementById("readiness-cards");
+      if (!strategies.length) {
+        readinessRows.innerHTML = `<tr><td colspan="8" class="hint">No strategy stats yet</td></tr>`;
+        readinessCards.innerHTML = `<div class="hint">No strategy stats yet</div>`;
+        return;
+      }
+      readinessRows.innerHTML = strategies.map(s => {
+        const ticks = Number(s.ticks_completed || 0);
+        const fills = Number(s.fills_total || 0);
+        const pct = Math.min(100, Math.round(((ticks / minTicks) * 50) + ((fills / minFills) * 50)));
+        return `<tr>
+          <td class="id">${esc(s.strategy)}</td>
+          <td class="num">${esc(s.ticks_completed)} / ${minTicks}</td>
+          <td class="num">${esc(s.fills_total)} / ${minFills}</td>
+          <td class="num">${money(s.expectancy_usd)}</td>
+          <td class="num">${esc(price(s.max_drawdown_pct))}</td>
+          <td class="${s.ready_for_live ? "ok" : "warn"}">${s.ready_for_live}</td>
+          <td><div class="progress"><i style="width:${pct}%"></i></div></td>
+          <td class="thesis">${esc((s.blockers || []).join("; ") || "-")}</td>
+        </tr>`;
+      }).join("");
+      readinessCards.innerHTML = strategies.map(s => {
+        const ticks = Number(s.ticks_completed || 0);
+        const fills = Number(s.fills_total || 0);
+        const pct = Math.min(100, Math.round(((ticks / minTicks) * 50) + ((fills / minFills) * 50)));
+        return kvCard(esc(s.strategy), [
+          ["Platform", esc(platformLabel(s.platform))],
+          ["Ticks", `${esc(s.ticks_completed)} / ${minTicks}`],
+          ["Fills", `${esc(s.fills_total)} / ${minFills}`],
+          ["Expectancy", money(s.expectancy_usd)],
+          ["DD%", esc(price(s.max_drawdown_pct))],
+          ["Ready", String(s.ready_for_live)],
+          ["Progress", pct + "%"],
+          ["Blockers", esc((s.blockers || []).join("; ") || "-")],
+        ]);
+      }).join("");
+    }
+
+    function renderPositions(positions, platform) {
+      const pos = filterByPlatform(positions.positions || [], platform);
+      const posRows = document.getElementById("positions-rows");
+      const posCards = document.getElementById("positions-cards");
+      if (!pos.length) {
+        posRows.innerHTML = `<tr><td colspan="6" class="hint">No open positions</td></tr>`;
+        posCards.innerHTML = `<div class="hint">No open positions</div>`;
+        return;
+      }
+      posRows.innerHTML = pos.map(p => `
+        <tr>
+          <td class="id" title="${esc(p.attribution || "")}">${esc(platformLabel(p.platform))}</td>
+          <td>${marketCell(p.question || p.title || p.thesis, p.symbol)}</td>
+          <td class="num">${esc(p.outcome || "-")}</td>
+          <td class="num">${esc(qty(p.quantity))}</td>
+          <td class="num">${esc(price(p.avg_cost))}</td>
+          <td class="num">${money(p.market_value)}</td>
+        </tr>`).join("");
+      posCards.innerHTML = pos.map(p => kvCard(
+        esc(humanTitle(p.question || p.title || p.thesis, p.symbol).slice(0, 80)),
+        [
+          ["Platform", esc(platformLabel(p.platform))],
+          ["Out", esc(p.outcome || "-")],
+          ["Qty", esc(qty(p.quantity))],
+          ["Avg", esc(price(p.avg_cost))],
+          ["MV", money(p.market_value)],
+          ["Slug", esc((p.symbol || "-").toString().slice(0, 64))],
+        ]
+      )).join("");
+    }
+
+    function renderIntents(intents, platform) {
+      const rows = filterByPlatform(intents.intents || [], platform);
+      const intentRows = document.getElementById("intents-rows");
+      const intentCards = document.getElementById("intents-cards");
+      if (!rows.length) {
+        intentRows.innerHTML = `<tr><td colspan="7" class="hint">No intents yet</td></tr>`;
+        intentCards.innerHTML = `<div class="hint">No intents yet</div>`;
+        return;
+      }
+      intentRows.innerHTML = rows.map(i => `
+        <tr>
+          <td class="id">${esc(platformLabel(i.platform))}</td>
+          <td class="id">${esc(i.strategy_id)}</td>
+          <td>${marketCell(i.question || i.title || i.thesis, i.symbol)}</td>
+          <td class="num">${esc(i.side)}</td>
+          <td class="num">${esc(qty(i.quantity))}</td>
+          <td class="id">${esc(i.state)}</td>
+          <td class="thesis">${esc((i.rationale || i.reject_reason || "-").toString().slice(0, 120))}</td>
+        </tr>`).join("");
+      intentCards.innerHTML = rows.map(i => kvCard(
+        esc(humanTitle(i.question || i.title || i.thesis, i.symbol).slice(0, 80)),
+        [
+          ["Platform", esc(platformLabel(i.platform))],
+          ["Strategy", esc(i.strategy_id)],
+          ["Side", esc(i.side)],
+          ["Qty", esc(qty(i.quantity))],
+          ["State", esc(i.state)],
+          ["Rationale", esc((i.rationale || i.reject_reason || "-").toString().slice(0, 100))],
+        ]
+      )).join("");
+    }
+
     async function load() {
-      const [status, readiness, intents, positions, intel, equity] = await Promise.all([
+      const [status, readiness, intents, positions, intel, equity, platforms] = await Promise.all([
         fetch("/status").then(r => r.json()),
         fetch("/readiness").then(r => r.json()),
         fetch("/intents?limit=12").then(r => r.json()),
         fetch("/positions").then(r => r.json()),
-        fetch("/intel?limit=8&movers=5").then(r => r.json()),
+        fetch("/intel?limit=100&movers=50").then(r => r.json()),
         fetch("/equity?limit=60").then(r => r.json()),
+        fetch("/platforms").then(r => r.json()).catch(() => ({ summaries: {} })),
       ]);
-      await loadHelper(false);
+      const helper = await loadHelper(false);
 
+      // Global shared controls always come from /status (not per-platform).
       const ks = status.kill_switch || {};
       document.getElementById("mode-badge").textContent = (status.mode || "paper");
       document.getElementById("platform-badge").textContent = status.platform_mode || "dual";
@@ -871,149 +1300,9 @@
         document.getElementById("platform-mode-select").value = status.platform_mode;
       }
 
-      renderFeeds(status.feed_health);
       renderEquity(equity.points || []);
-
-      const intelMeta = document.getElementById("intel-meta");
-      const snapCount = intel.snapshot_count || (intel.snapshots || []).length || 0;
-      intelMeta.innerHTML = `
-        <span class="${intel.enabled ? "ok" : "warn"}">${intel.enabled ? "LIVE_FEEDS on" : "feeds off / paper"}</span>
-        · snapshots: <strong>${snapCount}</strong>
-        ${intel.captured_at ? "· as of " + esc(formatEt(intel.captured_at)) : ""}
-      `;
-      const movers = ((intel.movers || []).length ? intel.movers : (intel.snapshots || [])).slice(0, 6);
-      const intelRows = document.getElementById("intel-rows");
-      const intelCards = document.getElementById("intel-cards");
-      if (!movers.length) {
-        intelRows.innerHTML = `<tr><td colspan="5" class="hint">No intel snapshots yet</td></tr>`;
-        intelCards.innerHTML = `<div class="hint">No intel snapshots yet</div>`;
-      } else {
-        intelRows.innerHTML = movers.map(m => {
-          const slug = m.symbol_or_slug || m.slug || m.ticker || "";
-          const title = m.question || m.title || "";
-          return `<tr>
-            <td class="id">${esc(m.venue)}</td>
-            <td>${marketCell(title, slug)}</td>
-            <td class="num">${esc(price(m.yes_price))}</td>
-            <td class="num ${Number(m.delta_prob) > 0 ? "ok" : (Number(m.delta_prob) < 0 ? "bad" : "")}">${esc(price(m.delta_prob))}</td>
-            <td class="id">${esc(m.category || "-")}</td>
-          </tr>`;
-        }).join("");
-        intelCards.innerHTML = movers.map(m => {
-          const slug = m.symbol_or_slug || m.slug || m.ticker || "";
-          const title = humanTitle(m.question || m.title, slug);
-          return kvCard(esc(title.slice(0, 80)), [
-            ["Venue", esc(m.venue)],
-            ["Yes", esc(price(m.yes_price))],
-            ["Delta", esc(price(m.delta_prob))],
-            ["Cat", esc(m.category || "-")],
-            ["Slug", esc(String(slug).slice(0, 64) || "-")],
-          ]);
-        }).join("");
-      }
-
-      document.getElementById("readiness-meta").innerHTML = `
-        Platform ready:
-        <strong class="${readiness.platform_ready ? "ok" : "warn"}">${readiness.platform_ready}</strong>
-        · loops ${esc(readiness.loops_completed)}
-        ${(readiness.blockers || []).length ? ` · <span class="warn">${esc((readiness.blockers || []).join("; "))}</span>` : ""}
-      `;
-      const gates = readiness.gates || {};
-      const minTicks = Number(gates.min_ticks || 50);
-      const minFills = Number(gates.min_fills || 10);
-      const readinessRows = document.getElementById("readiness-rows");
-      const readinessCards = document.getElementById("readiness-cards");
-      if (!(readiness.strategies || []).length) {
-        readinessRows.innerHTML = `<tr><td colspan="8" class="hint">No strategy stats yet</td></tr>`;
-        readinessCards.innerHTML = `<div class="hint">No strategy stats yet</div>`;
-      } else {
-        readinessRows.innerHTML = readiness.strategies.map(s => {
-          const ticks = Number(s.ticks_completed || 0);
-          const fills = Number(s.fills_total || 0);
-          const pct = Math.min(100, Math.round(((ticks / minTicks) * 50) + ((fills / minFills) * 50)));
-          return `<tr>
-            <td class="id">${esc(s.strategy)}</td>
-            <td class="num">${esc(s.ticks_completed)} / ${minTicks}</td>
-            <td class="num">${esc(s.fills_total)} / ${minFills}</td>
-            <td class="num">${money(s.expectancy_usd)}</td>
-            <td class="num">${esc(price(s.max_drawdown_pct))}</td>
-            <td class="${s.ready_for_live ? "ok" : "warn"}">${s.ready_for_live}</td>
-            <td><div class="progress"><i style="width:${pct}%"></i></div></td>
-            <td class="thesis">${esc((s.blockers || []).join("; ") || "-")}</td>
-          </tr>`;
-        }).join("");
-        readinessCards.innerHTML = readiness.strategies.map(s => {
-          const ticks = Number(s.ticks_completed || 0);
-          const fills = Number(s.fills_total || 0);
-          const pct = Math.min(100, Math.round(((ticks / minTicks) * 50) + ((fills / minFills) * 50)));
-          return kvCard(esc(s.strategy), [
-            ["Ticks", `${esc(s.ticks_completed)} / ${minTicks}`],
-            ["Fills", `${esc(s.fills_total)} / ${minFills}`],
-            ["Expectancy", money(s.expectancy_usd)],
-            ["DD%", esc(price(s.max_drawdown_pct))],
-            ["Ready", String(s.ready_for_live)],
-            ["Progress", pct + "%"],
-            ["Blockers", esc((s.blockers || []).join("; ") || "-")],
-          ]);
-        }).join("");
-      }
-
-      const pos = positions.positions || [];
-      const posRows = document.getElementById("positions-rows");
-      const posCards = document.getElementById("positions-cards");
-      if (!pos.length) {
-        posRows.innerHTML = `<tr><td colspan="6" class="hint">No open positions</td></tr>`;
-        posCards.innerHTML = `<div class="hint">No open positions</div>`;
-      } else {
-        posRows.innerHTML = pos.map(p => `
-          <tr>
-            <td class="id">${esc(p.venue)}</td>
-            <td>${marketCell(p.question || p.title || p.thesis, p.symbol)}</td>
-            <td class="num">${esc(p.outcome || "-")}</td>
-            <td class="num">${esc(qty(p.quantity))}</td>
-            <td class="num">${esc(price(p.avg_cost))}</td>
-            <td class="num">${money(p.market_value)}</td>
-          </tr>`).join("");
-        posCards.innerHTML = pos.map(p => kvCard(
-          esc(humanTitle(p.question || p.title || p.thesis, p.symbol).slice(0, 80)),
-          [
-            ["Venue", esc(p.venue)],
-            ["Out", esc(p.outcome || "-")],
-            ["Qty", esc(qty(p.quantity))],
-            ["Avg", esc(price(p.avg_cost))],
-            ["MV", money(p.market_value)],
-            ["Slug", esc((p.symbol || "-").toString().slice(0, 64))],
-          ]
-        )).join("");
-      }
-
-      const rows = intents.intents || [];
-      const intentRows = document.getElementById("intents-rows");
-      const intentCards = document.getElementById("intents-cards");
-      if (!rows.length) {
-        intentRows.innerHTML = `<tr><td colspan="6" class="hint">No intents yet</td></tr>`;
-        intentCards.innerHTML = `<div class="hint">No intents yet</div>`;
-      } else {
-        intentRows.innerHTML = rows.map(i => `
-          <tr>
-            <td class="id">${esc(i.strategy_id)}</td>
-            <td>${marketCell(i.question || i.title || i.thesis, i.symbol)}</td>
-            <td class="num">${esc(i.side)}</td>
-            <td class="num">${esc(qty(i.quantity))}</td>
-            <td class="id">${esc(i.state)}</td>
-            <td class="thesis">${esc((i.rationale || i.reject_reason || "-").toString().slice(0, 120))}</td>
-          </tr>`).join("");
-        intentCards.innerHTML = rows.map(i => kvCard(
-          esc(humanTitle(i.question || i.title || i.thesis, i.symbol).slice(0, 80)),
-          [
-            ["Strategy", esc(i.strategy_id)],
-            ["Side", esc(i.side)],
-            ["Qty", esc(qty(i.quantity))],
-            ["State", esc(i.state)],
-            ["Rationale", esc((i.rationale || i.reject_reason || "-").toString().slice(0, 100))],
-          ]
-        )).join("");
-      }
+      cache = { status, readiness, intents, positions, intel, helper, platforms };
+      applyPlatformView();
     }
 
     async function runCommand(cmd) {
@@ -1067,6 +1356,12 @@
     });
     document.querySelectorAll("[data-cmd]").forEach(btn => {
       btn.addEventListener("click", () => runCommand(btn.getAttribute("data-cmd")));
+    });
+    document.querySelectorAll(".plat-tab").forEach(btn => {
+      btn.addEventListener("click", () => {
+        selectedPlatform = btn.getAttribute("data-platform") || "all";
+        applyPlatformView();
+      });
     });
 
     load().catch(console.error);

@@ -15,9 +15,11 @@ from fastapi.responses import HTMLResponse, Response
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 
 from trading_worker.platform_attr import (
+    INTEL_PLATFORMS,
     PLATFORM_IDS,
     PLATFORM_LABELS,
     STRATEGY_TO_PLATFORM,
+    aggregate_realized_by_platform,
     enrich_row,
     filter_feeds_for_platform,
     platform_live_flag,
@@ -44,6 +46,8 @@ def _platform_summary(
     feed_health: dict[str, Any],
     venue_live_flags: dict[str, Any],
     strategy_errors: dict[str, Any],
+    realized_by_platform: dict[str, Decimal] | None = None,
+    realized_available: bool = False,
 ) -> dict[str, Any]:
     """Per-platform view stats. No per-platform risk limits or live toggles."""
     plat_pos = [p for p in positions if p.get("platform") == platform]
@@ -62,30 +66,38 @@ def _platform_summary(
         except Exception:
             pass
     plat_ready = [r for r in readiness_rows if r.get("platform") == platform]
-    realized = Decimal("0")
-    for r in plat_ready:
-        try:
-            realized += Decimal(str(r.get("realized_pnl") or 0))
-        except Exception:
-            pass
-    strategies = {
-        sid: STRATEGY_TO_PLATFORM.get(sid)
-        for sid in STRATEGY_TO_PLATFORM
-        if STRATEGY_TO_PLATFORM.get(sid) == platform
-    }
+    strategy_ids = [
+        sid for sid, plat in STRATEGY_TO_PLATFORM.items() if plat == platform
+    ]
+    ready_n = sum(1 for r in plat_ready if r.get("ready_for_live"))
+    if plat_ready:
+        strategy_status = f"{ready_n}/{len(plat_ready)} ready"
+    elif strategy_ids:
+        strategy_status = f"0/{len(strategy_ids)} ready"
+    else:
+        strategy_status = "none wired"
+
+    realized_val: str | None = None
+    if realized_available and realized_by_platform is not None:
+        realized_val = str(realized_by_platform.get(platform, Decimal("0")))
+
     return {
         "platform": platform,
         "label": PLATFORM_LABELS.get(platform, platform),
         "open_positions": len(plat_pos),
         "exposure_usd": str(exposure),
-        "realized_pnl_usd": str(realized),
+        # None when unavailable — dashboard must not invent $0.00.
+        "realized_pnl_usd": realized_val,
+        "realized_pnl_available": bool(realized_available),
         "unrealized_pnl_usd": str(unrealized),
         "feed_health": filter_feeds_for_platform(feed_health, platform),
         "strategies": plat_ready,
-        "strategy_ids": list(strategies.keys()),
+        "strategy_ids": strategy_ids,
+        "strategy_status": strategy_status,
         "strategy_errors": {
             k: v for k, v in strategy_errors.items() if STRATEGY_TO_PLATFORM.get(k) == platform
         },
+        "has_prediction_intel": platform in INTEL_PLATFORMS,
         # Visibility only — live stays false in paper; never a per-platform toggle.
         "live": platform_live_flag(venue_live_flags, platform),
         "live_locked": True,
@@ -538,11 +550,35 @@ def create_app(state: WorkerState, worker: AutonomousWorker | None = None) -> Fa
         """
         pos_payload: list[dict[str, Any]] = []
         ready_rows: list[dict[str, Any]] = []
+        realized_by_platform: dict[str, Decimal] = {}
+        realized_available = False
+        realized_unattributed = Decimal("0")
+        realized_total = Decimal("0")
         if worker is not None:
             pos_resp = await _positions_payload()
             pos_payload = list(pos_resp.get("positions") or [])
             ready_resp = await _readiness_payload()
             ready_rows = list(ready_resp.get("strategies") or [])
+            by_strategy = await worker.ledger.realized_pnl_by_strategy(
+                worker.settings.execution_mode
+            )
+            realized_by_platform = aggregate_realized_by_platform(by_strategy)
+            realized_available = True
+            # Reconcile to the same global residual shown on /status.
+            ledger_sum = sum(realized_by_platform.values(), Decimal("0"))
+            global_realized = Decimal(str(getattr(state, "realized_pnl_usd", Decimal(0))))
+            residual = global_realized - ledger_sum
+            if residual != 0:
+                realized_by_platform["unattributed"] = (
+                    realized_by_platform.get("unattributed", Decimal("0")) + residual
+                )
+            realized_unattributed = Decimal(
+                str(realized_by_platform.get("unattributed", Decimal("0")))
+            )
+            realized_total = sum(
+                (realized_by_platform.get(pid, Decimal("0")) for pid in PLATFORM_IDS),
+                Decimal("0"),
+            ) + realized_unattributed
         feed_health = dict(state.feed_health)
         live_flags = dict(state.venue_live_flags)
         summaries = [
@@ -553,6 +589,8 @@ def create_app(state: WorkerState, worker: AutonomousWorker | None = None) -> Fa
                 feed_health=feed_health,
                 venue_live_flags=live_flags,
                 strategy_errors=dict(state.strategy_errors),
+                realized_by_platform=realized_by_platform,
+                realized_available=realized_available,
             )
             for pid in PLATFORM_IDS
         ]
@@ -564,6 +602,19 @@ def create_app(state: WorkerState, worker: AutonomousWorker | None = None) -> Fa
             "summaries": {s["platform"]: s for s in summaries},
             "unattributed_positions": sum(
                 1 for p in pos_payload if p.get("platform") == "unattributed"
+            ),
+            "realized_pnl_available": realized_available,
+            "realized_pnl_unattributed_usd": str(realized_unattributed)
+            if realized_available
+            else None,
+            "realized_pnl_total_usd": str(realized_total) if realized_available else None,
+            "realized_pnl_note": (
+                "Per-platform realized = FIFO closed matches minus remaining open-lot "
+                "buy fees, attributed by strategy_id. Residual vs global /status "
+                "realized is kept under Unattributed so platform + unattributed "
+                "reconciles to the global figure."
+                if realized_available
+                else "Realized PnL per platform unavailable."
             ),
             "note": (
                 "Shared commander: one kill switch, one risk manager, one ledger. "
@@ -654,20 +705,37 @@ def create_app(state: WorkerState, worker: AutonomousWorker | None = None) -> Fa
         snap_e = [enrich_row(s, kind="intel") for s in snapshots]
         mover_e = [enrich_row(m, kind="intel") for m in mover_rows]
         sig_e = [enrich_row(s, kind="intel") for s in signals]
+        filtered_snaps = _filter_platform(snap_e, platform)
+        filtered_movers = _filter_platform(mover_e, platform)
+        filtered_sigs = _filter_platform(sig_e, platform)
+        plat = platform or "all"
+        empty_note = None
+        if plat not in ("all", "") and plat not in INTEL_PLATFORMS:
+            empty_note = (
+                f"{PLATFORM_LABELS.get(plat, plat)} has no prediction-market intel. "
+                "Intel covers Kalshi and Polymarket US only."
+            )
         return {
             "enabled": live_on,
             "batch_id": state.intel_last_batch_id
             or (snap_e[0].get("batch_id") if snap_e else None),
             "captured_at": state.intel_captured_at
             or (snap_e[0].get("captured_at") if snap_e else None),
-            "snapshot_count": state.intel_snapshot_count or len(snap_e),
-            "signal_count": state.intel_signal_count or len(sig_e),
-            "snapshots": _filter_platform(snap_e, platform),
+            "snapshot_count": len(filtered_snaps)
+            if plat != "all"
+            else (state.intel_snapshot_count or len(snap_e)),
+            "signal_count": len(filtered_sigs)
+            if plat != "all"
+            else (state.intel_signal_count or len(sig_e)),
+            "mover_count": len(filtered_movers),
+            "snapshots": filtered_snaps,
             "polymarket": [s for s in snap_e if s.get("venue") == "polymarket"],
             "kalshi": [s for s in snap_e if s.get("venue") == "kalshi"],
-            "movers": _filter_platform(mover_e, platform),
-            "signals": _filter_platform(sig_e, platform),
-            "platform": platform or "all",
+            "movers": filtered_movers,
+            "signals": filtered_sigs,
+            "platform": plat,
+            "has_prediction_intel": plat == "all" or plat in INTEL_PLATFORMS,
+            "empty_note": empty_note,
             "errors": errors,
         }
 

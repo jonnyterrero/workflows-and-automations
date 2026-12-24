@@ -184,6 +184,12 @@ async def test_positions_and_platforms_api_attribution(tmp_path) -> None:
         assert pdata["summaries"]["kalshi"]["live"] is False
         assert pdata["summaries"]["kalshi"]["live_locked"] is True
         assert pdata["summaries"]["kalshi"]["open_positions"] >= 1
+        # stage0_kalshi is wired even when readiness ticks are 0.
+        assert "none wired" not in pdata["summaries"]["kalshi"]["strategy_status"]
+        assert "ready" in pdata["summaries"]["kalshi"]["strategy_status"]
+        assert pdata["realized_pnl_available"] is True
+        assert pdata["summaries"]["kalshi"]["realized_pnl_available"] is True
+        assert pdata["summaries"]["kalshi"]["realized_pnl_usd"] is not None
 
         html = await client.get("/")
         text = html.text
@@ -192,9 +198,97 @@ async def test_positions_and_platforms_api_attribution(tmp_path) -> None:
         assert 'data-platform="polymarket_us"' in text
         assert 'data-platform="okx_us"' in text
         assert 'data-platform="public"' in text
+        assert "/intel?limit=100&movers=50" in text
         # Visible labels must not use em dashes; sanitizer JS may still mention the char.
         assert "Autonomous Trading Worker" in text
         assert "—" not in text.split("<script>")[0]
         assert "per-platform risk" not in text.lower()
         assert "Engage kill switch" in text
         assert "id=\"v-equity\"" in text
+        assert "no prediction-market intel" in text
+
+
+@pytest.mark.asyncio
+async def test_platforms_realized_reconciles_to_global(tmp_path) -> None:
+    """Platform realized + unattributed must equal /status realized_pnl_usd."""
+    db = tmp_path / "recon.db"
+    url = f"sqlite+aiosqlite:///{db}"
+    settings = PlatformSettings(
+        execution_mode=ExecutionMode.PAPER,
+        database_url=url,
+        starting_paper_equity_usd=Decimal(1000),
+        live_enabled=False,
+        live_feeds_enabled=False,
+    )
+    ledger = Ledger(url)
+    await ledger.create_tables()
+    state = WorkerState()
+    # Seed buys with fees on two platforms (open-only → negative realized = -fees).
+    for sid, symbol, fee in (
+        ("stage0_kalshi", "KXRECON", Decimal("0.12")),
+        ("stage0_polymarket_us", "PMUS-RECON", Decimal("0.08")),
+    ):
+        intent = OrderIntent(
+            strategy_id=sid,
+            venue=Venue.PAPER,
+            symbol=symbol,
+            asset_class=AssetClass.BINARY_EVENT,
+            side=OrderSide.BUY,
+            quantity=Decimal("5"),
+            limit_price=Decimal("0.50"),
+            outcome=BinaryOutcome.YES,
+            mode=ExecutionMode.PAPER,
+        )
+        await ledger.save_order_intent(intent)
+        await ledger.save_fill(
+            Fill(
+                order_id=intent.id,
+                venue=Venue.PAPER,
+                symbol=symbol,
+                side=OrderSide.BUY,
+                quantity=Decimal("5"),
+                price=Decimal("0.50"),
+                fee_usd=fee,
+                mode=ExecutionMode.PAPER,
+            )
+        )
+    # Global residual matches worker formula for open-fee books.
+    state.realized_pnl_usd = Decimal("-0.20")
+    worker = AutonomousWorker(
+        settings=settings,
+        ledger=ledger,
+        risk_engine=RiskEngine(RiskConfig(live_enabled=False)),
+        adapter=PaperAdapter(starting_cash_usd=Decimal(1000)),
+        strategies=[Stage0DemoStrategy(mode=ExecutionMode.PAPER, symbol="KXETHD-DEMO")],
+        state=state,
+    )
+    await worker.setup()
+    # Keep the seeded global figure after setup hydration.
+    state.realized_pnl_usd = Decimal("-0.20")
+
+    app = create_app(state, worker)
+    transport = ASGITransport(app=app)
+    async with AsyncClient(transport=transport, base_url="http://test") as client:
+        status = (await client.get("/status")).json()
+        plats = (await client.get("/platforms")).json()
+        global_r = Decimal(str(status["realized_pnl_usd"]))
+        assert global_r == Decimal("-0.20")
+        assert plats["realized_pnl_available"] is True
+        kalshi_r = Decimal(str(plats["summaries"]["kalshi"]["realized_pnl_usd"]))
+        pmus_r = Decimal(str(plats["summaries"]["polymarket_us"]["realized_pnl_usd"]))
+        unattr = Decimal(str(plats["realized_pnl_unattributed_usd"]))
+        okx_r = Decimal(str(plats["summaries"]["okx_us"]["realized_pnl_usd"]))
+        pub_r = Decimal(str(plats["summaries"]["public"]["realized_pnl_usd"]))
+        assert kalshi_r == Decimal("-0.12")
+        assert pmus_r == Decimal("-0.08")
+        assert kalshi_r + pmus_r + okx_r + pub_r + unattr == global_r
+        assert Decimal(str(plats["realized_pnl_total_usd"])) == global_r
+
+        intel_all = (await client.get("/intel", params={"limit": 100, "movers": 50})).json()
+        assert intel_all["has_prediction_intel"] is True
+        intel_okx = (
+            await client.get("/intel", params={"limit": 100, "movers": 50, "platform": "okx_us"})
+        ).json()
+        assert intel_okx["has_prediction_intel"] is False
+        assert intel_okx["empty_note"]
+        assert intel_okx["snapshot_count"] == 0

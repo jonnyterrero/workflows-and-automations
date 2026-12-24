@@ -224,3 +224,26 @@ def platform_live_flag(venue_live_flags: dict[str, Any] | None, platform: str) -
     if platform == "all":
         return any(bool(v) for v in flags.values())
     return bool(flags.get(platform, False))
+
+
+# Platforms that have prediction-market intel snapshots.
+INTEL_PLATFORMS: frozenset[str] = frozenset({"kalshi", "polymarket_us"})
+
+
+def aggregate_realized_by_platform(
+    by_strategy: dict[str, Any],
+) -> dict[str, Any]:
+    """Map strategy_id → Decimal realized into platform buckets (+ unattributed)."""
+    from decimal import Decimal
+
+    out: dict[str, Decimal] = {pid: Decimal("0") for pid in PLATFORM_IDS}
+    out["unattributed"] = Decimal("0")
+    out["demo"] = Decimal("0")
+    for sid, raw in by_strategy.items():
+        amount = Decimal(str(raw))
+        meta = attribute_platform(strategy_id=str(sid) if sid else None)
+        plat = meta["platform"]
+        if plat not in out:
+            out[plat] = Decimal("0")
+        out[plat] += amount
+    return out

@@ -476,3 +476,93 @@ async def test_retire_demo_positions_idempotent(ledger: Ledger) -> None:
     assert second["idempotent"] is True
     ctrl = await ledger.get_control_state()
     assert ctrl["platform_mode"] == "dual"
+
+
+@pytest.mark.asyncio
+async def test_realized_pnl_by_strategy_open_fees_and_closed(ledger: Ledger) -> None:
+    """Open-lot buy fees count as realized drag; closed matches add FIFO PnL."""
+    kalshi = "stage0_kalshi"
+    public = "stage0_public_rebalance"
+
+    k_buy = OrderIntent(
+        strategy_id=kalshi,
+        venue=Venue.PAPER,
+        symbol="KX-FEE",
+        asset_class=AssetClass.BINARY_EVENT,
+        side=OrderSide.BUY,
+        quantity=Decimal("10"),
+        limit_price=Decimal("0.40"),
+        mode=ExecutionMode.PAPER,
+        state=OrderState.FILLED,
+        outcome=BinaryOutcome.YES,
+    )
+    await ledger.save_order_intent(k_buy)
+    await ledger.save_fill(
+        Fill(
+            order_id=k_buy.id,
+            venue=Venue.PAPER,
+            symbol="KX-FEE",
+            side=OrderSide.BUY,
+            quantity=Decimal("10"),
+            price=Decimal("0.40"),
+            fee_usd=Decimal("0.10"),
+            mode=ExecutionMode.PAPER,
+        )
+    )
+
+    p_buy = OrderIntent(
+        strategy_id=public,
+        venue=Venue.PAPER,
+        symbol="SPY",
+        asset_class=AssetClass.EQUITY,
+        side=OrderSide.BUY,
+        quantity=Decimal("1"),
+        limit_price=Decimal("100"),
+        mode=ExecutionMode.PAPER,
+        state=OrderState.FILLED,
+    )
+    await ledger.save_order_intent(p_buy)
+    await ledger.save_fill(
+        Fill(
+            order_id=p_buy.id,
+            venue=Venue.PAPER,
+            symbol="SPY",
+            side=OrderSide.BUY,
+            quantity=Decimal("1"),
+            price=Decimal("100"),
+            fee_usd=Decimal("0.05"),
+            mode=ExecutionMode.PAPER,
+        )
+    )
+    p_sell = OrderIntent(
+        strategy_id=public,
+        venue=Venue.PAPER,
+        symbol="SPY",
+        asset_class=AssetClass.EQUITY,
+        side=OrderSide.SELL,
+        quantity=Decimal("1"),
+        limit_price=Decimal("110"),
+        mode=ExecutionMode.PAPER,
+        state=OrderState.FILLED,
+    )
+    await ledger.save_order_intent(p_sell)
+    await ledger.save_fill(
+        Fill(
+            order_id=p_sell.id,
+            venue=Venue.PAPER,
+            symbol="SPY",
+            side=OrderSide.SELL,
+            quantity=Decimal("1"),
+            price=Decimal("110"),
+            fee_usd=Decimal("0.02"),
+            mode=ExecutionMode.PAPER,
+        )
+    )
+
+    by_sid = await ledger.realized_pnl_by_strategy(ExecutionMode.PAPER)
+    # Kalshi: open buy fee only → -0.10
+    assert by_sid[kalshi] == Decimal("-0.10")
+    # Public: close 110-100 -0.02 sell fee -0.05 buy fee = 9.93
+    assert by_sid[public] == Decimal("9.93")
+    total = sum(by_sid.values(), Decimal("0"))
+    assert total == Decimal("9.83")

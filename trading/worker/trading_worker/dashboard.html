@@ -965,20 +965,27 @@
         if (Number.isFinite(mv)) exposure += Math.abs(mv);
         if (Number.isFinite(mv) && Number.isFinite(qty) && Number.isFinite(avg)) unreal += mv - qty * avg;
       });
-      let realized = 0;
-      ready.forEach(s => {
-        const r = Number(s.realized_pnl || 0);
-        if (Number.isFinite(r)) realized += r;
-      });
       const liveFlag = summary ? !!summary.live : false;
       document.getElementById("ps-open").textContent = String(summary ? summary.open_positions : pos.length);
       document.getElementById("ps-exposure").textContent = money(summary ? summary.exposure_usd : exposure);
-      document.getElementById("ps-realized").textContent = money(summary ? summary.realized_pnl_usd : realized);
+      const realizedAvailable = summary
+        ? summary.realized_pnl_available === true && summary.realized_pnl_usd != null
+        : false;
+      document.getElementById("ps-realized").textContent = realizedAvailable
+        ? money(summary.realized_pnl_usd)
+        : "n/a";
       document.getElementById("ps-unrealized").textContent = money(summary ? summary.unrealized_pnl_usd : unreal);
-      const readyN = ready.filter(s => s.ready_for_live).length;
-      document.getElementById("ps-strategies").textContent = ready.length
-        ? (readyN + "/" + ready.length + " ready")
-        : "none wired";
+      const ids = (summary && summary.strategy_ids) || [];
+      if (summary && summary.strategy_status) {
+        document.getElementById("ps-strategies").textContent = summary.strategy_status;
+      } else if (ready.length) {
+        const readyN = ready.filter(s => s.ready_for_live).length;
+        document.getElementById("ps-strategies").textContent = readyN + "/" + ready.length + " ready";
+      } else if (ids.length) {
+        document.getElementById("ps-strategies").textContent = "0/" + ids.length + " ready";
+      } else {
+        document.getElementById("ps-strategies").textContent = "none wired";
+      }
       const liveEl = document.getElementById("ps-live");
       liveEl.textContent = liveFlag ? "true (locked)" : "false";
       liveEl.className = "val " + (liveFlag ? "bad" : "ok");
@@ -1027,24 +1034,41 @@
 
     function renderIntel(intel, platform) {
       const intelMeta = document.getElementById("intel-meta");
-      const allMovers = ((intel.movers || []).length ? intel.movers : (intel.snapshots || []));
-      const movers = filterByPlatform(allMovers, platform).slice(0, 6);
-      const snapCount = filterByPlatform(intel.snapshots || [], platform).length
-        || (platform === "all" ? (intel.snapshot_count || 0) : movers.length);
+      const noPredIntel = platform === "okx_us" || platform === "public";
+      const snaps = filterByPlatform(intel.snapshots || [], platform);
+      const allMovers = (intel.movers || []).length ? intel.movers : (intel.snapshots || []);
+      const movers = filterByPlatform(allMovers, platform).slice(0, 8);
+      const snapCount = snaps.length;
+      const moverCount = filterByPlatform(intel.movers || [], platform).length;
+      if (noPredIntel) {
+        intelMeta.innerHTML = `
+          <span class="warn">no prediction-market intel</span>
+          · ${esc(platformLabel(platform))}
+          · snapshots: <strong>0</strong>
+        `;
+        const emptyMsg = esc(platformLabel(platform))
+          + " has no prediction-market intel. Intel covers Kalshi and Polymarket US only.";
+        document.getElementById("intel-rows").innerHTML =
+          `<tr><td colspan="5" class="hint">${emptyMsg}</td></tr>`;
+        document.getElementById("intel-cards").innerHTML = `<div class="hint">${emptyMsg}</div>`;
+        return;
+      }
       intelMeta.innerHTML = `
         <span class="${intel.enabled ? "ok" : "warn"}">${intel.enabled ? "LIVE_FEEDS on" : "feeds off / paper"}</span>
         · snapshots: <strong>${snapCount}</strong>
+        · movers: <strong>${moverCount}</strong>
         ${platform !== "all" ? ` · ${esc(platformLabel(platform))}` : ""}
         ${intel.captured_at ? "· as of " + esc(formatEt(intel.captured_at)) : ""}
       `;
       const intelRows = document.getElementById("intel-rows");
       const intelCards = document.getElementById("intel-cards");
-      if (!movers.length) {
+      if (!movers.length && !snaps.length) {
         intelRows.innerHTML = `<tr><td colspan="5" class="hint">No intel snapshots yet</td></tr>`;
         intelCards.innerHTML = `<div class="hint">No intel snapshots yet</div>`;
         return;
       }
-      intelRows.innerHTML = movers.map(m => {
+      const rows = movers.length ? movers : snaps.slice(0, 8);
+      intelRows.innerHTML = rows.map(m => {
         const slug = m.symbol_or_slug || m.slug || m.ticker || "";
         const title = m.question || m.title || "";
         return `<tr>
@@ -1055,7 +1079,7 @@
           <td class="id">${esc(m.category || "-")}</td>
         </tr>`;
       }).join("");
-      intelCards.innerHTML = movers.map(m => {
+      intelCards.innerHTML = rows.map(m => {
         const slug = m.symbol_or_slug || m.slug || m.ticker || "";
         const title = humanTitle(m.question || m.title, slug);
         return kvCard(esc(title.slice(0, 80)), [
@@ -1188,7 +1212,7 @@
         fetch("/readiness").then(r => r.json()),
         fetch("/intents?limit=12").then(r => r.json()),
         fetch("/positions").then(r => r.json()),
-        fetch("/intel?limit=8&movers=5").then(r => r.json()),
+        fetch("/intel?limit=100&movers=50").then(r => r.json()),
         fetch("/equity?limit=60").then(r => r.json()),
         fetch("/platforms").then(r => r.json()).catch(() => ({ summaries: {} })),
       ]);

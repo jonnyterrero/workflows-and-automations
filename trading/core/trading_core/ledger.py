@@ -833,6 +833,67 @@ class Ledger:
                 max_drawdown_pct=Decimal("0"),
             )
 
+    async def realized_pnl_by_strategy(
+        self,
+        mode: ExecutionMode | None = None,
+    ) -> dict[str, Decimal]:
+        """FIFO closed PnL minus remaining open-lot buy fees, keyed by strategy_id.
+
+        Open buy fees are a realized cash drag (cash falls by price+fee while cost
+        basis only rises by price). Including them makes the sum of strategy buckets
+        match the worker global residual ``equity - unrealized - starting``
+        (= ``cash + open_cost_basis - starting``) when equity = cash + mark.
+        Strategies with no fills are omitted (not zero-filled).
+        """
+        by_strategy: dict[str, Decimal] = {}
+        async with self._session_factory() as session:
+            fill_stmt = (
+                select(FillRow, OrderIntentRow)
+                .join(OrderIntentRow, FillRow.order_id == OrderIntentRow.id)
+                .order_by(FillRow.filled_at.asc())
+            )
+            if mode is not None:
+                fill_stmt = fill_stmt.where(FillRow.mode == mode.value)
+            rows = (await session.execute(fill_stmt)).all()
+
+        # Lots: [qty, price, remaining_buy_fee, strategy_id]
+        lots: dict[str, list[list[Any]]] = {}
+        for fill, intent in rows:
+            sid = str(intent.strategy_id or "") or "unattributed"
+            outcome = (intent.outcome or "").strip().lower()
+            key = f"{fill.venue}:{fill.symbol}:{outcome}"
+            qty = Decimal(fill.quantity)
+            price = Decimal(fill.price)
+            fee = Decimal(fill.fee_usd or 0)
+            if fill.side == OrderSide.BUY.value:
+                lots.setdefault(key, []).append([qty, price, fee, sid])
+                continue
+            remaining = qty
+            while remaining > 0 and lots.get(key):
+                lot_qty, lot_price, lot_fee, lot_sid = lots[key][0]
+                matched = min(remaining, lot_qty)
+                frac = matched / qty if qty else Decimal("0")
+                lot_frac = matched / lot_qty if lot_qty else Decimal("0")
+                matched_sell_fee = fee * frac if qty else Decimal("0")
+                matched_buy_fee = lot_fee * lot_frac
+                pnl = matched * (price - lot_price) - matched_sell_fee - matched_buy_fee
+                by_strategy[lot_sid] = by_strategy.get(lot_sid, Decimal("0")) + pnl
+                remaining -= matched
+                lot_qty -= matched
+                if lot_qty <= 0:
+                    lots[key].pop(0)
+                else:
+                    lots[key][0][0] = lot_qty
+                    lots[key][0][2] = lot_fee - matched_buy_fee
+
+        for lot_list in lots.values():
+            for _qty, _price, lot_fee, lot_sid in lot_list:
+                if lot_fee:
+                    by_strategy[lot_sid] = by_strategy.get(lot_sid, Decimal("0")) - Decimal(
+                        lot_fee
+                    )
+        return by_strategy
+
     async def list_recent_orders(self, limit: int = 20) -> list[OrderIntent]:
         async with self._session_factory() as session:
             stmt = select(OrderIntentRow).order_by(OrderIntentRow.created_at.desc()).limit(limit)

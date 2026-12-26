@@ -334,18 +334,25 @@ async def test_dashboard_html_dual_mode_sections(shared_db) -> None:
         dash = await client.get("/")
         assert dash.status_code == 200
         html = dash.text
-        assert "Autonomous Trading Worker" in html
+        assert "Paper Trading Desk" in html
         assert "Trade Helper Setups" in html
-        assert "Commander Controls" in html
+        assert "Desk Controls" in html
         assert "Live Prediction Intel" in html
-        assert "Graduation Readiness" in html
+        assert "Strategies and Live Readiness" in html
         assert "Open Positions" in html
         assert "Recent Orders" in html or "Recent Intents" in html
         assert "PAPER MODE" in html
         assert "analysis only, not financial advice" in html
         assert "overflow-wrap: anywhere" not in html
         assert "word-break: break-word" not in html
-        assert 'id="helper"' in html and 'span-12' in html
+        assert 'id="helper"' in html and "span-12" in html
+        assert 'data-view="overview"' in html
+        assert 'data-view="positions"' in html
+        assert 'data-view="ideas"' in html
+        assert 'data-view="controls"' in html
+        assert "Engage Kill Switch" in html
+        assert "Controls unlocked" in html
+        assert "Unlock controls" in html
         assert "/trade-helper" in html
         assert "/readiness" in html
         assert "/equity" in html

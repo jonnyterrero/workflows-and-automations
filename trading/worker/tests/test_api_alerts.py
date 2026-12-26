@@ -51,7 +51,7 @@ async def test_dashboard_and_status_endpoints(worker) -> None:
     async with AsyncClient(transport=transport, base_url="http://test") as client:
         dash = await client.get("/")
         assert dash.status_code == 200
-        assert "Autonomous Trading Worker" in dash.text
+        assert "Paper Trading Desk" in dash.text
         assert "text/html" in dash.headers.get("content-type", "")
 
         health = await client.get("/health")

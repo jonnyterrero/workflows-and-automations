@@ -200,10 +200,13 @@ async def test_positions_and_platforms_api_attribution(tmp_path) -> None:
         assert 'data-platform="public"' in text
         assert "/intel?limit=100&movers=50" in text
         # Visible labels must not use em dashes; sanitizer JS may still mention the char.
-        assert "Autonomous Trading Worker" in text
+        assert "Paper Trading Desk" in text
         assert "—" not in text.split("<script>")[0]
         assert "per-platform risk" not in text.lower()
-        assert "Engage kill switch" in text
+        assert "Engage Kill Switch" in text
+        assert 'data-view="overview"' in text
+        assert 'data-view="positions"' in text
+        assert "Unlock controls" in text
         assert "id=\"v-equity\"" in text
         assert "no prediction-market intel" in text
         assert "Never reuse the global flag" in text

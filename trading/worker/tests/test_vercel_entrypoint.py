@@ -53,7 +53,7 @@ async def test_dashboard_and_read_endpoints(vercel_env) -> None:
         dash = await client.get("/")
         assert dash.status_code == 200
         assert "text/html" in dash.headers.get("content-type", "")
-        assert "Autonomous Trading Worker" in dash.text
+        assert "Paper Trading Desk" in dash.text
 
         health = await client.get("/health")
         assert health.status_code == 200
@@ -90,7 +90,9 @@ async def test_dashboard_and_read_endpoints(vercel_env) -> None:
         assert "movers" in ibody
         assert "Live Prediction Intel" in dash.text
         assert "Trade Helper Setups" in dash.text
-        assert "Graduation Readiness" in dash.text
+        assert "Strategies and Live Readiness" in dash.text
+        assert 'data-view="overview"' in dash.text
+        assert 'data-view="controls"' in dash.text
 
         readiness = await client.get("/readiness")
         assert "strategies" in readiness.json()
